@@ -1,0 +1,120 @@
+/// b-bit MinHash: keeps the lowest bits of each value, so a signature takes a fraction of the space.
+namespace datasketch
+
+pub struct BBitMinHash {
+    pub scheme: Scheme,
+    pub seed: u64,
+    /// Bits kept per value.
+    pub b: u64,
+    /// The size of the set over the size of its universe.
+    pub r: f64,
+    priv values: Vec<u32>,
+}
+
+/// Shortens a signature to `b` bits a value, `b` in 0..=32.
+pub fn BBitMinHash.new(m: MinHash, b: u64, r: f64) -> BBitMinHash fails { Invalid } {
+    if b > 32 { fail Invalid { why: "b must be an integer in [0, 32]" } }
+    if r > 1.0 { fail Invalid { why: "r must be a float in [0.0, 1.0]" } }
+    let mask: u64 = (1 << b) - 1
+    let values: Vec<u32> = Vec.with_capacity(m.len())
+    for i in 0..m.len() { values.push((m.at(i) & mask).to_u32()) }
+    BBitMinHash { scheme: m.scheme, seed: m.seed, b, r, values }
+}
+
+pub fn BBitMinHash.len(m: BBitMinHash) -> u64 { m.values.len() }
+
+pub fn BBitMinHash.digest(m: BBitMinHash) -> Vec<u32> { m.values.clone() }
+
+pub fn BBitMinHash.is_same(m: BBitMinHash, o: BBitMinHash) -> bool {
+    m.scheme == o.scheme && m.seed == o.seed && m.b == o.b && m.r == o.r && m.values == o.values
+}
+
+/// The chance that two different values share their lowest bits.
+priv fn chance(r: f64, b: u64) -> f64 {
+    if r == 0.0 { return 1.0 / (1 << b).to_f64() }
+    let all: u64 = 1 << b
+    r * powi(1.0 - r, all - 1) / (1.0 - powi(1.0 - r, all))
+}
+
+/// The estimated Jaccard similarity, corrected for values that are equal by chance.
+pub fn BBitMinHash.jaccard(m: BBitMinHash, o: BBitMinHash) -> f64 fails { Invalid } {
+    if m.b != o.b { fail Invalid { why: "Cannot compare two b-bit MinHashes with different b values" } }
+    if m.scheme != o.scheme { fail Invalid { why: "Cannot compare two b-bit MinHashes with different permutation schemes" } }
+    if m.seed != o.seed { fail Invalid { why: "Cannot compare two b-bit MinHashes with different set of permutations" } }
+    if m.len() != o.len() { fail Invalid { why: "Cannot compare two b-bit MinHashes with different numbers of permutations" } }
+    let raw = count_same32(m.values, o.values).to_f64() / m.len().to_f64()
+    let a1 = chance(m.r, m.b)
+    let a2 = chance(o.r, o.b)
+    let c1 = a1
+    let c2 = a2
+    if m.r != 0.0 || o.r != 0.0 {
+        let div = 1.0 / (m.r + o.r)
+        c1 = (a1 * o.r + a2 * m.r) * div
+        c2 = (a1 * m.r + a2 * o.r) * div
+    }
+    (raw - c1) / (1.0 - c2)
+}
+
+/// The bits a value takes in the stored form.
+priv fn slot_bits(b: u64) -> u64 fails { Invalid } {
+    if b == 0 { fail Invalid { why: "Incorrect value of b" } }
+    let s: u64 = 1
+    while s < b { s = s * 2 }
+    s
+}
+
+priv fn bbit_header(scheme: Scheme) -> u64 { if scheme is .Legacy { 21 } else { 22 } }
+
+/// The size of the stored form.
+pub fn BBitMinHash.bytesize(m: BBitMinHash) -> u64 fails { Invalid } {
+    let per = 64 / slot_bits(m.b)?
+    bbit_header(m.scheme) + (m.len() + per - 1) / per * 8
+}
+
+/// The stored form: a header, then the values packed into 64-bit blocks.
+pub fn BBitMinHash.serialize(m: BBitMinHash) -> Vec<u8> fails { Invalid } {
+    let slot = slot_bits(m.b)?
+    let per = 64 / slot
+    let out: Vec<u8> = Vec.with_capacity(m.bytesize()?)
+    put(mut out, m.seed, 8, .Little)
+    out.push(m.b.to_u8())
+    put(mut out, m.r.to_bits(), 8, .Little)
+    let n = m.len()
+    if m.scheme is .Legacy { put(mut out, n, 4, .Little) } else {
+        put(mut out, 0x1_0000_0000 - n, 4, .Little)
+        out.push(m.scheme.code())
+    }
+    let i: u64 = 0
+    while i < n {
+        let block: u64 = 0
+        for j in 0..per { if i + j < n { block = block | (m.values[i + j].to_u64() << ((per - 1 - j) * slot)) } }
+        put(mut out, block, 8, .Little)
+        i += per
+    }
+    out
+}
+
+/// Reads the stored form.
+pub fn BBitMinHash.deserialize(data: [u8]) -> BBitMinHash fails { Invalid } {
+    let at: u64 = 0
+    let seed = take(data, mut at, 8, .Little)?
+    let b = take(data, mut at, 1, .Little)?
+    let r = std.f64.from_bits(take(data, mut at, 8, .Little)?)
+    let n = take(data, mut at, 4, .Little)?
+    let scheme: Scheme = .Legacy
+    if n >= 0x8000_0000 {
+        n = 0x1_0000_0000 - n
+        scheme = Scheme.from_code(take(data, mut at, 1, .Little)?.to_u8())?
+    }
+    if b > 32 { fail Invalid { why: "Incorrect value of b" } }
+    let slot = slot_bits(b)?
+    let per = 64 / slot
+    if data.len() < at + (n + per - 1) / per * 8 { fail Invalid { why: "the buffer is too short: ${data.len()} bytes" } }
+    let mask: u64 = (1 << slot) - 1
+    let values: Vec<u32> = Vec.with_capacity(n)
+    while values.len() < n {
+        let block = take(data, mut at, 8, .Little)?
+        for j in 0..per { if values.len() < n { values.push(((block >> ((per - 1 - j) * slot)) & mask).to_u32()) } }
+    }
+    BBitMinHash { scheme, seed, b, r, values }
+}

@@ -1,0 +1,84 @@
+/// HyperLogLog and weighted MinHash. The expected values come from datasketch 2.1 (commit 9c34f2a).
+namespace datasketch
+
+fn counted(p: u64, plus: bool, n: u64) -> HyperLogLog fails { Invalid } {
+    let h = hll_new(p, plus)?
+    for i in 0..n { h.update("$i") }
+    h
+}
+
+test "counts are close to the truth" {
+    for plus in [false, true] {
+        for n in [10u64, 1000, 30000] {
+            // Three standard errors of 1.04 / sqrt(m).
+            let got = counted(12, plus, n)?.count()
+            assert (got - n.to_f64()).abs() / n.to_f64() < 3.0 * 1.04 / 64.0
+        }
+        assert counted(8, plus, 0)?.count() == 0.0
+    }
+}
+
+test "registers follow the hash" {
+    let h = HyperLogLog.new(4)?
+    // Register 3 and 28 bits of which the top 4 are zero.
+    h.update_hash((1 << 27) | 3)?
+    assert h.digest()[3] == 5
+    h.update_hash(5)?
+    assert h.digest()[5] == 29
+    assert why(try h.update_hash(4294967296)) == "Hash value overflow, maximum size is 28                    bits"
+}
+
+test "merging is counting both" {
+    let a = counted(8, true, 500)?
+    let b = HyperLogLog.new_plus(8)?
+    for i in 300..900 { b.update("$i") }
+    let u = HyperLogLog.union([a.clone(), b.clone()])?
+    assert u.is_same(counted(8, true, 900)?)
+    a.merge(b)?
+    assert a.is_same(u)
+    a.clear()
+    assert a.is_empty()
+    assert (try b.merge(counted(8, false, 1)?)).is_err()
+    assert (try b.merge(counted(9, true, 1)?)).is_err()
+    assert (try HyperLogLog.union([b])).is_err()
+}
+
+test "stored counts" {
+    let h = counted(6, false, 100)?
+    let d = h.serialize()
+    assert d.len() == 65 && d[0] == 6
+    assert HyperLogLog.deserialize(d, false)?.is_same(h)
+    assert HyperLogLog.from_registers(h.digest(), false)?.is_same(h)
+    assert (try HyperLogLog.deserialize(d[0..64], false)).is_err()
+    assert (try HyperLogLog.from_registers(d, false)).is_err()
+    assert why(try HyperLogLog.new(3)) == "p=3 should be in range [4 : 16]"
+}
+
+test "weighted samples are the original's" {
+    let g = WeightedMinHashGenerator.new(4, 3, 7)?
+    let m = g.minhash([1.0, 0.0, 2.5, 3.0])?
+    assert m.samples == [Sample { k: 3, t: 0 }, Sample { k: 3, t: 1 }, Sample { k: 2, t: 0 }]
+    assert g.minhash_sparse([(3, 3.0), (0, 0.5), (2, 2.5), (0, 0.5)])? == m
+    let h = WeightedMinHashGenerator.new(4, 64, 1)?
+    assert h.minhash([1.0, 2.0, 3.0, 4.0])?.jaccard(h.minhash([1.0, 2.0, 3.0, 5.0])?)? == 0.890625
+}
+
+test "weights that make no sense are refused" {
+    let g = WeightedMinHashGenerator.new(2, 3, 7)?
+    assert why(try g.minhash([1.0])) == "Input dimension mismatch, expecting 2"
+    assert why(try g.minhash([0.0, 0.0])) == "Input is all zeros"
+    assert why(try g.minhash([1.0, -1.0])) == "Input weights must be non-negative"
+    assert why(try g.minhash([1.0, std.f64.INFINITY])) == "Input weights must be finite"
+    assert why(try g.minhash([1.0, 1e300])) == "Input weights must be finite"
+    assert (try WeightedMinHashGenerator.new(2, 0, 7)).is_err()
+    let many = g.minhash_many([[0.0, 0.0], [1.0, 2.0]])?
+    assert many[0].is_none() && many[1].is_some()
+}
+
+test "sums and integrals" {
+    let xs: Vec<f64> = []
+    for i in 0..1000 { xs.push(i.to_f64()) }
+    assert sum(xs) == 499500.0
+    assert (integrate(0.0, 1.0, { x => x * x }) - 1.0 / 3.0).abs() < 1e-12
+    assert powi(1.5, 5) == 7.59375
+}

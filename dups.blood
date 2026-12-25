@@ -1,0 +1,158 @@
+/// Near-duplicate lines or files: MinHash signatures go through the LSH index one at a time, and each new text is
+/// compared with the earlier ones that share a bucket.
+namespace datasketch
+
+/// How texts become signatures.
+@derive(Copy)
+pub struct TextOptions {
+    pub num_perm: u64 = 128
+    pub seed: u64 = 1
+    pub scheme: Scheme = .Affine32
+    pub shingling: Shingling = Shingling {}
+}
+
+pub struct DupOptions {
+    pub text: TextOptions
+    pub threshold: f64 = 0.9
+    pub weights: (f64, f64) = even_weights()
+    pub params: Option<(u64, u64)> = .None
+    /// Compare the texts themselves instead of the signatures. Takes 8 more bytes per piece of text.
+    pub exact: bool = false
+    /// Leave near duplicates of earlier texts out of the index.
+    pub unique: bool = false
+    /// Leave texts with the signature of an earlier one out of the index: enough to tell groups apart.
+    pub groups: bool = false
+}
+
+pub struct Match { pub id: u64, pub score: f64 }
+
+/// A finder of near duplicates. Give it texts one by one.
+pub struct Finder {
+    priv o: DupOptions,
+    priv p: Permutations,
+    priv bands: Bands,
+    priv m: MinHash,
+    priv join: std.bytes.Bytes,
+    priv words: Vec<u32> = [],
+    priv hits: Vec<u32> = [],
+    /// The number of each indexed text. It differs from its place once a text was left out.
+    priv ids: Vec<u32> = [],
+    /// The sorted hashes of the pieces of each indexed text, for `exact`.
+    priv sets: Vec<Vec<u64>> = [],
+    priv count: u64 = 0,
+}
+
+pub fn Finder.new(move o: DupOptions) -> Finder fails { Invalid } {
+    let (b, r) = LshOptions { threshold: o.threshold, num_perm: o.text.num_perm, weights: o.weights, params: o.params }.resolve()?
+    let p = Permutations.new(o.text.num_perm, o.text.seed, o.text.scheme)?
+    let m = MinHash.new(p)
+    let width: u64 = if o.text.scheme is .Affine32 { 1 } else { 2 }
+    Finder { o, p, bands: Bands.new(b, r, width, m.len()), m, join: std.bytes.Bytes.new() }
+}
+
+/// Takes the next text, which gets the next number from 0, and returns the earlier texts that are at least as
+/// similar as the threshold. A text of white space only is like no other.
+pub fn Finder.add(mut f: Finder, text: [u8], mut out: Vec<Match>) {
+    out.clear()
+    let id = f.count
+    f.count += 1
+    f.m.clear()
+    let set: Vec<u64> = []
+    let exact = f.o.exact
+    let join = std.mem.replace(mut f.join, std.bytes.Bytes.new())
+    let cut = f.o.text.shingling
+    let some = shingles(text, cut, mut join, { piece =>
+        let hash = f.p.hash(piece)
+        f.m.add(f.p, hash)
+        if exact { set.push(if f.p.scheme is .Affine64 { hash } else { sha1_hash64(piece) }) }
+    })
+    f.join = join
+    if !some { return }
+    if exact {
+        set.sort_unstable()
+        set.dedup()
+    }
+    f.words.clear()
+    f.m.put_words(mut f.words)
+    f.hits.clear()
+    let late = f.o.unique || f.o.groups
+    if late { f.bands.find(f.words, f.bands.b, mut f.hits) } else { let _ = f.bands.insert(f.words, true, mut f.hits) }
+    f.hits.sort_unstable()
+    f.hits.dedup()
+    let same = false
+    for hit in f.hits {
+        let at = hit.to_u64()
+        let score = if exact { exact_jaccard(set, f.sets[at]) } else { f.estimate(at) }
+        if score < f.o.threshold { continue }
+        out.push(Match { id: f.ids[at].to_u64(), score })
+        if score == 1.0 { same = true }
+        if f.o.unique { return }
+    }
+    if late {
+        if same { return }
+        let none: Vec<u32> = []
+        let _ = f.bands.insert(f.words, false, mut none)
+    }
+    f.ids.push(id.to_u32())
+    if exact { f.sets.push(set) }
+}
+
+/// The share of equal rows in the signature at `at` and the current one.
+priv fn Finder.estimate(f: Finder, at: u64) -> f64 {
+    let e = f.bands.entry(at)
+    let n = f.m.len()
+    let same: u64 = 0
+    if f.bands.width == 1 { same = count_same32(e, f.words) } else {
+        for i in 0..n { if e[2 * i] == f.words[2 * i] && e[2 * i + 1] == f.words[2 * i + 1] { same += 1 } }
+    }
+    same.to_f64() / n.to_f64()
+}
+
+/// The Jaccard similarity of two sorted sets.
+pub fn exact_jaccard(a: [u64], b: [u64]) -> f64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let both: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] { both += 1; i += 1; j += 1 } else if a[i] < b[j] { i += 1 } else { j += 1 }
+    }
+    let all = a.len() + b.len() - both
+    if all == 0 { 1.0 } else { both.to_f64() / all.to_f64() }
+}
+
+/// Sets that grow together.
+pub struct Groups { priv up: Vec<u32> = [] }
+
+pub fn Groups.add(mut g: Groups) { g.up.push(g.up.len().to_u32()) }
+
+/// The first member of the group of `x`.
+pub fn Groups.root(mut g: Groups, x: u64) -> u64 {
+    let at = x
+    while g.up[at].to_u64() != at {
+        g.up[at] = g.up[g.up[at].to_u64()]
+        at = g.up[at].to_u64()
+    }
+    at
+}
+
+pub fn Groups.join(mut g: Groups, a: u64, b: u64) {
+    let x = g.root(a)
+    let y = g.root(b)
+    if x < y { g.up[y] = x.to_u32() } else { g.up[x] = y.to_u32() }
+}
+
+/// The groups of two or more, by their first member.
+pub fn Groups.list(mut g: Groups) -> Vec<Vec<u64>> {
+    let place: Map<u64, u64> = Map.new()
+    let out: Vec<Vec<u64>> = []
+    for x in 0..g.up.len() {
+        let root = g.root(x)
+        if root == x { continue }
+        if place.lookup(root) is .Some(at) { out[at].push(x) } else {
+            place.insert(root, out.len())
+            out.push([root, x])
+        }
+    }
+    out.sort_by { a, b => a[0].cmp(b[0]) }
+    out
+}

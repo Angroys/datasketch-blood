@@ -1,0 +1,150 @@
+/// MinHash LSH Forest: finds the `k` most similar sets, without a threshold.
+namespace datasketch
+
+pub struct MinHashLshForest<K> {
+    /// The number of trees, and their depth.
+    pub l: u64,
+    pub k: u64,
+    priv scheme: Option<Scheme> = .None,
+    priv width: u64 = 0,
+    priv words: Vec<Vec<u32>> = [],
+    priv ids: Map<K, u32>,
+    priv names: Vec<K> = [],
+    /// For each tree, the entries in the order of their rows. Made by `index`.
+    priv trees: Vec<Vec<u32>> = [],
+}
+
+/// An empty forest of `l` trees for signatures of `num_perm` values. The defaults of the Python library are 128
+/// and 8.
+pub fn MinHashLshForest.new<K: Eq + Hash>(num_perm: u64, l: u64) -> MinHashLshForest<K> fails { Invalid } {
+    if l == 0 || num_perm == 0 { fail Invalid { why: "num_perm and l must be positive" } }
+    if l > num_perm { fail Invalid { why: "l cannot be greater than num_perm" } }
+    let f = MinHashLshForest<K> { l, k: num_perm / l, ids: Map.new() }
+    for _ in 0..l { f.trees.push([]) }
+    f
+}
+
+priv fn forest_words<K, S: Rows>(f: MinHashLshForest<K>, s: S) -> Vec<u32> fails { Invalid } {
+    if s.rows() < f.k * f.l { fail Invalid { why: "The num_perm of MinHash out of range" } }
+    if f.scheme is .Some(known) && s.family() is .Some(given) && known != given { fail scheme_clash(given, known) }
+    if f.width != 0 && f.width != s.width() { fail Invalid { why: "Query and indexed sketches must use the same hash row format" } }
+    let words: Vec<u32> = Vec.with_capacity(s.rows() * s.width())
+    s.put_words(mut words)
+    words.truncate(f.k * f.l * s.width())
+    words
+}
+
+/// Adds a set. It can be found once `index` has been called.
+pub fn MinHashLshForest.add<K: Eq + Hash + Clone, S: Rows>(mut f: MinHashLshForest<K>, key: K, s: S) fails { Invalid } {
+    let words = forest_words(f, s)?
+    if s.family() is .Some(x) { f.scheme = .Some(x) }
+    if f.ids.contains(key) { fail Invalid { why: "The given key has already been added" } }
+    f.width = s.width()
+    f.ids.insert(key.clone(), f.names.len().to_u32())
+    f.names.push(key.clone())
+    f.words.push(words)
+}
+
+/// Makes every added set searchable.
+pub fn MinHashLshForest.index<K>(mut f: MinHashLshForest<K>) {
+    let size = f.k * f.width
+    let trees: Vec<Vec<u32>> = []
+    for tree in 0..f.l {
+        let order: Vec<u32> = Vec.with_capacity(f.names.len())
+        for id in 0..f.names.len() { order.push(id.to_u32()) }
+        let from = tree * size
+        order.sort_unstable_by { a, b =>
+            let c = compare_words(f.words[a.to_u64()], f.words[b.to_u64()], from, size)
+            if c is .Equal { a.cmp(b) } else { c }
+        }
+        trees.push(order)
+    }
+    f.trees = trees
+}
+
+priv fn compare_words(a: [u32], b: [u32], from: u64, size: u64) -> Ordering {
+    for i in from..from + size { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    .Equal
+}
+
+/// Up to `k` keys, those that share the longest prefix with the query in any tree first.
+pub fn MinHashLshForest.query<K: Clone, S: Rows>(f: MinHashLshForest<K>, s: S, k: u64) -> Vec<K> fails { Invalid } {
+    if k == 0 { fail Invalid { why: "k must be positive" } }
+    let words = forest_words(f, s)?
+    let out: Vec<K> = []
+    for id in f.search(words, k) { out.push(f.names[id.to_u64()].clone()) }
+    out
+}
+
+priv fn MinHashLshForest.search<K>(f: MinHashLshForest<K>, words: [u32], k: u64) -> Vec<u32> {
+    let found: Vec<u32> = []
+    if f.width == 0 { return found }
+    let seen: Set<u32> = Set.new()
+    let depth = f.k
+    while depth > 0 {
+        for tree in 0..f.l {
+            let from = tree * f.k * f.width
+            let size = depth * f.width
+            let order: [u32] = f.trees[tree]
+            let lo: u64 = 0
+            let hi = order.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if compare_words(f.words[order[mid].to_u64()], words, from, size) is .Less { lo = mid + 1 } else { hi = mid }
+            }
+            while lo < order.len() && compare_words(f.words[order[lo].to_u64()], words, from, size) is .Equal {
+                if seen.insert(order[lo]) {
+                    found.push(order[lo])
+                    if found.len() == k { return found }
+                }
+                lo += 1
+            }
+        }
+        depth -= 1
+    }
+    found
+}
+
+/// Up to `k` keys and their estimated similarity, the best of `num_candidates` (the Python library takes `2 * k`).
+pub fn MinHashLshForest.query_ranked<K: Clone, S: Rows>(f: MinHashLshForest<K>, s: S, k: u64, num_candidates: u64) -> Vec<(K, f64)> fails { Invalid } {
+    if k == 0 { fail Invalid { why: "k must be positive" } }
+    if num_candidates < k { fail Invalid { why: "num_candidates must be at least k" } }
+    let words = forest_words(f, s)?
+    let rows = f.k * f.l
+    let scores: Vec<(u32, u64)> = []
+    for id in f.search(words, num_candidates) {
+        let mine: [u32] = f.words[id.to_u64()]
+        let same: u64 = 0
+        for row in 0..rows { if compare_words(mine, words, row * f.width, f.width) is .Equal { same += 1 } }
+        scores.push((id, same))
+    }
+    scores.sort_by { a, b => b.1.cmp(a.1) }
+    let out: Vec<(K, f64)> = []
+    for x in scores { if out.len() < k { out.push((f.names[x.0.to_u64()].clone(), x.1.to_f64() / rows.to_f64())) } }
+    out
+}
+
+/// The values stored for a key, as 32-bit words with the high word of each value first.
+pub fn MinHashLshForest.stored_words<K: Eq + Hash>(f: MinHashLshForest<K>, key: K) -> Vec<u32> fails { Invalid } {
+    let .Some(id) = f.ids.lookup(key) else { fail Invalid { why: "The provided key does not exist in the LSHForest" } }
+    f.words[id.to_u64()].clone()
+}
+
+/// The stored values of a key added with a MinHash.
+pub fn MinHashLshForest.get_minhash_hashvalues<K: Eq + Hash>(f: MinHashLshForest<K>, key: K) -> Vec<u64> fails { Invalid } {
+    let words = f.stored_words(key)?
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < words.len() {
+        if f.width == 1 { out.push(words[i].to_u64()); i += 1 } else {
+            out.push((words[i].to_u64() << 32) | words[i + 1].to_u64())
+            i += 2
+        }
+    }
+    out
+}
+
+pub fn MinHashLshForest.contains<K: Eq + Hash>(f: MinHashLshForest<K>, key: K) -> bool { f.ids.contains(key) }
+
+/// Whether nothing can be found yet.
+pub fn MinHashLshForest.is_empty<K>(f: MinHashLshForest<K>) -> bool { f.trees[0].len() == 0 }

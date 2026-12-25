@@ -1,0 +1,7 @@
+/// Sketches for similar sets, near-duplicate text, distinct counts and nearest neighbours.
+Package {
+    name: "datasketch"
+    version: "0.1.0"
+    entry: "datasketch.main"
+    caps: [.Env, .Fs, .Stdio]
+}

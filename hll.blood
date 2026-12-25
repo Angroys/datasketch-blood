@@ -1,0 +1,168 @@
+/// HyperLogLog and HyperLogLog++: count the distinct values of a stream in a few hundred bytes.
+namespace datasketch
+
+pub struct HyperLogLog {
+    /// Whether this is HyperLogLog++: 64-bit hashes, and a correction for small counts.
+    pub plus: bool,
+    pub p: u64,
+    priv reg: Vec<u8>,
+}
+
+/// An empty sketch of `2^p` registers, `p` in 4..=16.
+pub fn HyperLogLog.new(p: u64) -> HyperLogLog fails { Invalid } { hll_new(p, false)? }
+
+/// An empty HyperLogLog++ sketch.
+pub fn HyperLogLog.new_plus(p: u64) -> HyperLogLog fails { Invalid } { hll_new(p, true)? }
+
+priv fn hll_new(p: u64, plus: bool) -> HyperLogLog fails { Invalid } {
+    if p < 4 || p > 16 { fail Invalid { why: "p=$p should be in range [4 : 16]" } }
+    HyperLogLog { plus, p, reg: Vec.filled(1 << p, 0) }
+}
+
+/// A sketch from stored registers.
+pub fn HyperLogLog.from_registers(reg: [u8], plus: bool) -> HyperLogLog fails { Invalid } {
+    let p: u64 = 0
+    while p < 20 && (1 << p) < reg.len() { p += 1 }
+    if (1 << p) != reg.len() { fail Invalid { why: "The imported register has                     incorrect size. Expect a power of 2." } }
+    let h = hll_new(p, plus)?
+    h.reg = reg.to_vec()
+    h
+}
+
+pub fn HyperLogLog.len(h: HyperLogLog) -> u64 { h.reg.len() }
+
+pub fn HyperLogLog.digest(h: HyperLogLog) -> Vec<u8> { h.reg.clone() }
+
+pub fn HyperLogLog.is_same(h: HyperLogLog, o: HyperLogLog) -> bool { h.plus == o.plus && h.reg == o.reg }
+
+/// Adds a value.
+pub fn HyperLogLog.update(mut h: HyperLogLog, value: [u8]) {
+    let hash = if h.plus { sha1_hash64(value) } else { sha1_hash32(value) }
+    h.raise(hash, bit_len(hash >> h.p))
+}
+
+/// Adds a value by a hash of your own, of 32 bits, or 64 for HyperLogLog++.
+pub fn HyperLogLog.update_hash(mut h: HyperLogLog, hash: u64) fails { Invalid } {
+    let used = bit_len(hash >> h.p)
+    if used > h.max_rank() { fail Invalid { why: "Hash value overflow, maximum size is ${h.max_rank()}                    bits" } }
+    h.raise(hash, used)
+}
+
+priv fn HyperLogLog.max_rank(h: HyperLogLog) -> u64 { if h.plus { 64 - h.p } else { 32 - h.p } }
+
+priv fn bit_len(x: u64) -> u64 { 64 - x.leading_zeros() }
+
+priv fn HyperLogLog.raise(mut h: HyperLogLog, hash: u64, used: u64) {
+    let at = hash & (h.reg.len() - 1)
+    let rank = (h.max_rank() + 1 - used).to_u8()
+    if rank > h.reg[at] { h.reg[at] = rank }
+}
+
+/// The estimate before corrections.
+priv fn HyperLogLog.raw(h: HyperLogLog) -> f64 {
+    let m = h.reg.len().to_f64()
+    let alpha: f64 = if h.p == 4 { 0.673 } else if h.p == 5 { 0.697 } else if h.p == 6 { 0.709 } else { 0.7213 / (1.0 + 1.079 / m) }
+    let parts: Vec<f64> = Vec.with_capacity(h.reg.len())
+    for r in h.reg { parts.push(1.0 / (1 << r.to_u64()).to_f64()) }
+    alpha * (m * m) / sum(parts)
+}
+
+priv fn HyperLogLog.zeros(h: HyperLogLog) -> u64 {
+    let n: u64 = 0
+    for r in h.reg { if r == 0 { n += 1 } }
+    n
+}
+
+priv fn linear(m: u64, zeros: u64) -> f64 { m.to_f64() * (m.to_f64() / zeros.to_f64()).ln() }
+
+/// The estimated number of distinct values.
+pub fn HyperLogLog.count(h: HyperLogLog) -> f64 {
+    let m = h.reg.len()
+    let zeros = h.zeros()
+    if h.plus {
+        if zeros > 0 {
+            let lc = linear(m, zeros)
+            if lc <= HLL_THRESHOLDS[h.p - 4] { return lc }
+        }
+        let e = h.raw()
+        return if e <= 5.0 * m.to_f64() { e - bias(e, h.p) } else { e }
+    }
+    let e = h.raw()
+    if e <= 2.5 * m.to_f64() && zeros > 0 { return linear(m, zeros) }
+    if e <= 1.0 / 30.0 * 4294967296.0 { return e }
+    -4294967296.0 * (1.0 - e / 4294967296.0).ln()
+}
+
+/// Whether a plain sketch is close to the point where its correction changes. The Python library then warns
+/// that the estimate may not satisfy the accuracy guarantee.
+pub fn HyperLogLog.is_near_threshold(h: HyperLogLog) -> bool {
+    let limit = 2.5 * h.reg.len().to_f64()
+    !h.plus && (h.raw() - limit).abs() / limit < 0.15
+}
+
+/// The mean bias of the six measured estimates closest to `e`.
+priv fn bias(e: f64, p: u64) -> f64 {
+    let from = HLL_STARTS[p - 4]
+    let to = HLL_STARTS[p - 3]
+    let near: [u64; 6] = [0; 6]
+    let gaps: [f64; 6] = [std.f64.INFINITY; 6]
+    for i in from..to {
+        let d = e - HLL_ESTIMATES[i]
+        let gap = d * d
+        if gap >= gaps[5] { continue }
+        let k: u64 = 5
+        while k > 0 && gaps[k - 1] > gap {
+            gaps[k] = gaps[k - 1]
+            near[k] = near[k - 1]
+            k -= 1
+        }
+        gaps[k] = gap
+        near[k] = i
+    }
+    let total: f64 = 0.0
+    for i in near { total += HLL_BIASES[i] }
+    total / 6.0
+}
+
+/// Adds everything the other sketch has seen.
+pub fn HyperLogLog.merge(mut h: HyperLogLog, o: HyperLogLog) fails { Invalid } {
+    if h.p != o.p { fail Invalid { why: "Cannot merge HyperLogLog with different                    precisions." } }
+    if h.plus != o.plus { fail Invalid { why: "Cannot merge HyperLogLog with different hash widths" } }
+    for i in 0..h.reg.len() { if o.reg[i] > h.reg[i] { h.reg[i] = o.reg[i] } }
+}
+
+/// The sketch of everything any of them has seen.
+pub fn HyperLogLog.union(all: [HyperLogLog]) -> HyperLogLog fails { Invalid } {
+    if all.len() < 2 { fail Invalid { why: "Cannot union less than 2 HyperLogLog                    sketches" } }
+    let out = all[0].clone()
+    for h in all {
+        if h.p != out.p { fail Invalid { why: "Cannot union HyperLogLog sketches with                    different precisions" } }
+        if h.plus != out.plus { fail Invalid { why: "Cannot union HyperLogLog sketches with different hash widths" } }
+        out.merge(h)?
+    }
+    out
+}
+
+pub fn HyperLogLog.is_empty(h: HyperLogLog) -> bool { h.zeros() == h.reg.len() }
+
+pub fn HyperLogLog.clear(mut h: HyperLogLog) { h.reg = Vec.filled(1 << h.p, 0) }
+
+/// The size of the stored form.
+pub fn HyperLogLog.bytesize(h: HyperLogLog) -> u64 { 1 + h.reg.len() }
+
+/// The stored form: `p`, then the registers.
+pub fn HyperLogLog.serialize(h: HyperLogLog) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(h.bytesize())
+    out.push(h.p.to_u8())
+    for r in h.reg { out.push(r) }
+    out
+}
+
+/// Reads the stored form, which does not say whether it is a HyperLogLog++.
+pub fn HyperLogLog.deserialize(data: [u8], plus: bool) -> HyperLogLog fails { Invalid } {
+    if data.len() == 0 { fail Invalid { why: "the buffer is too short: 0 bytes" } }
+    let h = hll_new(data[0].to_u64(), plus)?
+    if data.len() < h.bytesize() { fail Invalid { why: "the buffer is too short: ${data.len()} bytes" } }
+    for i in 0..h.reg.len() { h.reg[i] = data[i + 1] }
+    h
+}

@@ -1,0 +1,143 @@
+/// LSHBloom: MinHash LSH with a Bloom filter per band. It only says whether something similar was seen before,
+/// in a small and fixed amount of memory.
+namespace datasketch
+
+priv const BLOOM_MAGIC: str = "DSKBLM01"
+
+/// The settings of a Bloom index.
+pub struct BloomOptions {
+    pub threshold: f64 = 0.9
+    pub num_perm: u64 = 128
+    /// The number of sets to expect, and the false positive rate of each filter. Both must be given.
+    pub n: u64 = 0
+    pub fp: f64 = 0.0
+    pub weights: (f64, f64) = even_weights()
+    pub params: Option<(u64, u64)> = .None
+}
+
+pub struct MinHashLshBloom {
+    pub b: u64,
+    pub r: u64,
+    pub h: u64,
+    priv scheme: Option<Scheme> = .None,
+    /// The bits per filter, and the hashes per value.
+    priv bits: u64,
+    priv hashes: u64,
+    /// The filters, one after the other.
+    priv words: Vec<u64> = [],
+}
+
+pub fn MinHashLshBloom.new(o: BloomOptions) -> MinHashLshBloom fails { Invalid } {
+    check_weights_sum(o.threshold, o.num_perm, o.weights)?
+    if o.n == 0 { fail Invalid { why: "n for LSHBloom must be >= 0" } }
+    if !(o.fp > 0.0 && o.fp < 1.0) { fail Invalid { why: "fp must be in (0.0, 1.0)" } }
+    let (b, r) = LshOptions { threshold: o.threshold, num_perm: o.num_perm, weights: o.weights, params: o.params }.resolve()?
+    let hashes = std.f64.max(1.0, (-(o.fp.log2())).ceil()).to_u64()
+    // The size that gives the wanted rate with a whole number of hashes.
+    let per = -(hashes.to_f64()) / (1.0 - (o.fp.ln() / hashes.to_f64()).exp()).ln()
+    let bits = ((per * o.n.to_f64()).ceil().to_u64() / 64 + 1) * 64
+    MinHashLshBloom { b, r, h: o.num_perm, bits, hashes, words: Vec.filled(bits / 64 * b, 0) }
+}
+
+/// The filters hold the sum of a band's values, as in the Python library.
+@overflow(wrap)
+priv fn band_sum(words: [u32], width: u64) -> u64 {
+    let t: u64 = 0
+    let i: u64 = 0
+    while i < words.len() {
+        if width == 1 { t += words[i].to_u64(); i += 1 } else {
+            t += (words[i].to_u64() << 32) | words[i + 1].to_u64()
+            i += 2
+        }
+    }
+    t % MERSENNE
+}
+
+/// Where bit `i` of a value is in a filter.
+@overflow(wrap)
+priv fn bloom_bit(x: u64, i: u64, bits: u64) -> u64 {
+    let h = x + 0x9e37_79b9_7f4a_7c15
+    h = (h ^ (h >> 30)) * 0xbf58_476d_1ce4_e5b9
+    h = (h ^ (h >> 27)) * 0x94d0_49bb_1331_11eb
+    h = h ^ (h >> 31)
+    let step = (h * 0xff51_afd7_ed55_8ccd) ^ (h >> 33)
+    (h + i * (step | 1)) % bits
+}
+
+priv fn bloom_words<S: Rows>(t: MinHashLshBloom, m: S) -> Vec<u32> fails { Invalid } {
+    if m.rows() != t.h { fail Invalid { why: "Expecting minhash with length ${t.h}, got ${m.rows()}" } }
+    if t.scheme is .Some(known) && m.family() is .Some(given) && known != given { fail scheme_clash(given, known) }
+    let words: Vec<u32> = Vec.with_capacity(m.rows() * m.width())
+    m.put_words(mut words)
+    words
+}
+
+/// Adds a set.
+pub fn MinHashLshBloom.insert<S: Rows>(mut t: MinHashLshBloom, m: S) fails { Invalid } {
+    let words = bloom_words(t, m)?
+    if m.family() is .Some(f) { t.scheme = .Some(f) }
+    let size = t.r * m.width()
+    for band in 0..t.b {
+        let x = band_sum(words[band * size..band * size + size], m.width())
+        for i in 0..t.hashes {
+            let bit = band * t.bits + bloom_bit(x, i, t.bits)
+            t.words[bit / 64] = t.words[bit / 64] | (1 << (bit % 64))
+        }
+    }
+}
+
+/// Whether a similar set was likely added before.
+pub fn MinHashLshBloom.query<S: Rows>(t: MinHashLshBloom, m: S) -> bool fails { Invalid } {
+    let words = bloom_words(t, m)?
+    let size = t.r * m.width()
+    for band in 0..t.b {
+        let x = band_sum(words[band * size..band * size + size], m.width())
+        let all = true
+        for i in 0..t.hashes {
+            let bit = band * t.bits + bloom_bit(x, i, t.bits)
+            if (t.words[bit / 64] >> (bit % 64)) & 1 == 0 { all = false; break }
+        }
+        if all { return true }
+    }
+    false
+}
+
+/// The index as bytes. The Python library's files cannot be read, nor can it read these.
+pub fn MinHashLshBloom.serialize(t: MinHashLshBloom) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64 + t.words.len() * 8)
+    for c in std.bytes.of_str(BLOOM_MAGIC) { out.push(c) }
+    let scheme: u64 = match t.scheme { .None => 0, .Some(s) => if s is .Legacy { 3 } else { s.code().to_u64() } }
+    for v in [t.b, t.r, t.h, t.bits, t.hashes, scheme] { put(mut out, v, 8, .Little) }
+    for w in t.words { put(mut out, w, 8, .Little) }
+    out
+}
+
+/// Reads the bytes made by `serialize`.
+pub fn MinHashLshBloom.deserialize(data: [u8]) -> MinHashLshBloom fails { Invalid } {
+    let broken = Invalid { why: "this is not a Bloom index" }
+    if data.len() < 56 || !data[0..8].eq(std.bytes.of_str(BLOOM_MAGIC)) { fail broken }
+    let at: u64 = 8
+    let b = take(data, mut at, 8, .Little)?
+    let r = take(data, mut at, 8, .Little)?
+    let h = take(data, mut at, 8, .Little)?
+    let bits = take(data, mut at, 8, .Little)?
+    let hashes = take(data, mut at, 8, .Little)?
+    let code = take(data, mut at, 8, .Little)?
+    let size = data.len() - at
+    if b < 2 || r < 1 || h > MAX32 || b > h || r > h || b * r > h || hashes < 1 || hashes > 2000 || code > 3 { fail broken }
+    if bits == 0 || bits % 64 != 0 || size % 8 != 0 || bits / 64 > size / 8 || bits / 64 * b != size / 8 { fail broken }
+    let scheme: Option<Scheme> = if code == 0 { .None } else if code == 3 { .Some(Scheme.Legacy) } else { .Some(Scheme.from_code(code.to_u8())?) }
+    let t = MinHashLshBloom { b, r, h, scheme, bits, hashes, words: Vec.with_capacity(size / 8) }
+    while at < data.len() { t.words.push(take(data, mut at, 8, .Little)?) }
+    t
+}
+
+/// Writes the index to a file.
+pub fn MinHashLshBloom.save(t: MinHashLshBloom, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, t.serialize())?
+}
+
+/// Reads an index from a file.
+pub fn MinHashLshBloom.load(path: str) -> MinHashLshBloom needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    MinHashLshBloom.deserialize(std.sys.Fs.read(path)?)?
+}

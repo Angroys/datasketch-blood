@@ -1,0 +1,578 @@
+/// The command line of datasketch-blood.
+namespace datasketch
+
+const VERSION: str = "datasketch-blood 0.1.0"
+
+const HELP: str = """
+usage: datasketch-blood COMMAND [options] [FILE...]
+
+Finds near duplicates, compares sets and counts distinct values with sketches.
+Reads standard input if there is no FILE, or for the FILE "-".
+
+commands:
+  dups      near-duplicate lines, or files with --files
+  seen      lines that are not like any line before, in a fixed amount of memory
+  jaccard   the estimated and the exact similarity of two files
+  count     the number of distinct lines
+  topk      for each line of the second file, the most similar lines of the first
+  contain   for each line of the second file, the lines of the first that contain it
+  minhash   the signature of each line
+  weighted  the weighted signature of each line of numbers
+  nearest   for each point of the second file, the nearest points of the first
+  params    the bands and rows used for a threshold
+
+texts are sets of words, or of
+  -n, --ngram N          N words in a row (default 1)
+  -c, --chars            characters instead of words
+
+signatures
+  -k, --num-perm N       values per signature (default 128)
+      --seed N           seed of the permutations (default 1)
+      --scheme NAME      affine32 (default), affine64 or legacy
+
+dups, seen, contain, params
+  -t, --threshold X      least similarity, 0 to 1 (default 0.9)
+  -w, --weights FP,FN    importance of avoiding false positives and false negatives (default 0.5,0.5)
+      --params B,R       bands and rows per band, instead of the best for the threshold
+
+dups
+  -g, --groups           print groups instead of pairs
+  -u, --unique           print the texts that are not like an earlier one that was printed
+  -e, --exact            compare the texts themselves, not their signatures
+  -f, --files            compare whole files; folders are searched
+
+seen
+  -N, --expect N         number of lines to expect (default 1000000)
+      --fp X             false positive rate of each filter (default 0.001)
+      --index FILE       read what was seen from FILE, and save it there
+
+count
+  -p, --precision N      2^N registers, 4 to 16 (default 8)
+      --plus             HyperLogLog++: 64-bit hashes, and better for small counts
+
+topk, nearest
+  -K, --top N            results per query (default 10)
+      --trees N          topk: number of trees (default 8)
+      --candidates N     topk: candidates to rank (default twice the results)
+      --metric NAME      nearest: euclidean (default) or cosine
+  -m N                   nearest: neighbours per node (default 16); contain: most rows per band (default 8)
+      --ef N             nearest: neighbours to consider (default 200)
+
+contain
+      --parts N          number of partitions (default 16)
+
+minhash
+      --hex              print the stored form of a LeanMinHash
+      --bits N           print the stored form of a b-bit MinHash
+
+  -h, --help             show this help
+  -V, --version          show the version
+"""
+
+/// The command line makes no sense.
+priv struct Misuse { why: str }
+
+priv struct Options {
+    text: TextOptions
+    threshold: f64 = 0.9
+    weights: (f64, f64) = even_weights()
+    params: Option<(u64, u64)> = .None
+    groups: bool = false
+    unique: bool = false
+    exact: bool = false
+    whole: bool = false
+    expect: u64 = 1000000
+    fp: f64 = 0.001
+    index: str = ""
+    precision: u64 = 8
+    plus: bool = false
+    top: u64 = 10
+    trees: u64 = 8
+    candidates: u64 = 0
+    metric: str = "euclidean"
+    m: u64 = 0
+    ef: u64 = 200
+    parts: u64 = 16
+    hex: bool = false
+    bits: Option<u64> = .None
+    files: Vec<str> = []
+}
+
+priv fn whole(name: str, v: str) -> u64 fails { Misuse } {
+    std.num.parse_u64(v) catch { _ => fail Misuse { why: "$name needs a whole number, not \"$v\"" } }
+}
+
+priv fn real(name: str, v: str) -> f64 fails { Misuse } {
+    let x = std.num.parse_f64(v) catch { _ => fail Misuse { why: "$name needs a number, not \"$v\"" } }
+    if !x.is_finite() { fail Misuse { why: "$name needs a number, not \"$v\"" } }
+    x
+}
+
+priv fn pair(name: str, v: str) -> (str, str) fails { Misuse } {
+    let at = v.find(",") catch { _ => fail Misuse { why: "$name needs two values with a comma between them" } }
+    (v[0..at].clone(), v[at + 1..].clone())
+}
+
+/// The long name of an option.
+priv fn full_name(name: str) -> str {
+    match name {
+        "-n" => "--ngram"
+        "-c" => "--chars"
+        "-k" => "--num-perm"
+        "-t" => "--threshold"
+        "-w" => "--weights"
+        "-g" => "--groups"
+        "-u" => "--unique"
+        "-e" => "--exact"
+        "-f" => "--files"
+        "-N" => "--expect"
+        "-p" => "--precision"
+        "-K" => "--top"
+        _ => name.clone()
+    }
+}
+
+priv fn parse_options(args: [str]) -> Options fails { Misuse, Invalid } {
+    let o = Options { text: TextOptions {} }
+    let i: u64 = 0
+    let only_files = false
+    let valued: Vec<str> = [
+        "--ngram", "--num-perm", "--seed", "--scheme", "--threshold", "--weights", "--params", 
+        "--expect", "--fp", "--index", "--precision", "--top", "--trees", "--candidates", 
+        "--metric", "-m", "--ef", "--parts", "--bits",
+    ]
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if only_files || a == "-" || !a.starts_with("-") { o.files.push(a); continue }
+        if a == "--" { only_files = true; continue }
+        let given: Option<str> = .None
+        let name = full_name(a)
+        if a.starts_with("--") {
+            let at = a.find("=") ?? 0
+            if at > 0 {
+                name = a[0..at].clone()
+                given = .Some(a[at + 1..].clone())
+            }
+        } else if a.len() > 2 {
+            // -t0.8
+            let short: str = a[0..2].clone()
+            name = full_name(short)
+            given = .Some(a[2..].clone())
+        }
+        let flag = true
+        match name {
+            "--chars" => { o.text.shingling.chars = true }
+            "--groups" => { o.groups = true }
+            "--unique" => { o.unique = true }
+            "--exact" => { o.exact = true }
+            "--files" => { o.whole = true }
+            "--plus" => { o.plus = true }
+            "--hex" => { o.hex = true }
+            _ => { flag = false }
+        }
+        if flag {
+            if given.is_some() { fail Misuse { why: "unknown option $a" } }
+            continue
+        }
+        if !valued.contains(name) {
+            fail Misuse { why: "unknown option $a" }
+        }
+        if given.is_none() {
+            if i == args.len() { fail Misuse { why: "$name needs a value" } }
+            given = .Some(args[i].clone())
+            i += 1
+        }
+        let v = given ?? ""
+        match name {
+            "--ngram" => { o.text.shingling.n = whole(name, v)? }
+            "--num-perm" => { o.text.num_perm = whole(name, v)? }
+            "--seed" => { o.text.seed = whole(name, v)? }
+            "--scheme" => { o.text.scheme = Scheme.from_name(v)? }
+            "--threshold" => { o.threshold = real(name, v)? }
+            "--weights" => {
+                let (x, y) = pair(name, v)?
+                o.weights = (real(name, x)?, real(name, y)?)
+            }
+            "--params" => {
+                let (x, y) = pair(name, v)?
+                o.params = .Some((whole(name, x)?, whole(name, y)?))
+            }
+            "--expect" => { o.expect = whole(name, v)? }
+            "--fp" => { o.fp = real(name, v)? }
+            "--index" => { o.index = v }
+            "--precision" => { o.precision = whole(name, v)? }
+            "--top" => { o.top = whole(name, v)? }
+            "--trees" => { o.trees = whole(name, v)? }
+            "--candidates" => { o.candidates = whole(name, v)? }
+            "--metric" => { o.metric = v }
+            "-m" => { o.m = whole(name, v)? }
+            "--ef" => { o.ef = whole(name, v)? }
+            "--parts" => { o.parts = whole(name, v)? }
+            _ => { o.bits = .Some(whole(name, v)?) }
+        }
+    }
+    if o.text.shingling.n == 0 { fail Misuse { why: "--ngram must be at least 1" } }
+    if o.text.num_perm > 1048576 { fail Misuse { why: "--num-perm can be at most 1048576" } }
+    if o.top == 0 { fail Misuse { why: "--top must be at least 1" } }
+    if o.groups && o.unique { fail Misuse { why: "use either --groups or --unique" } }
+    o
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        try {
+            for a in args {
+                if a == "--" { break }
+                if a == "-h" || a == "--help" || args[0] == "help" { std.sys.Stdio.write_out("$HELP\n")?; return 0 }
+                if a == "-V" || a == "--version" { std.sys.Stdio.write_out("$VERSION\n")?; return 0 }
+            }
+            let o = parse_options(args[1..])?
+            let out = std.io.StdoutWriter.new()
+            run(args[0], o, mut out)?
+            out.finish()?
+            0
+        } catch {
+            Misuse { why } => {
+                std.sys.Stdio.eprintln("datasketch-blood: $why\nTry 'datasketch-blood --help'.")
+                2
+            }
+            Invalid { why } => {
+                std.sys.Stdio.eprintln("datasketch-blood: $why")
+                2
+            }
+            std.sys.IoError { path, kind } => {
+                if kind is .BrokenPipe { return 1 }
+                let what = match kind { .NotFound => "no such file", .Denied => "permission denied", .IsDir => "is a directory", _ => "$kind" }
+                std.sys.Stdio.eprintln("datasketch-blood: $path: $what")
+                1
+            }
+        }
+    }
+}
+
+priv fn run(command: str, o: Options, mut out: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { Misuse, Invalid, std.sys.IoError } {
+    match command {
+        "dups" => dups(o, mut out)?
+        "seen" => seen(o, mut out)?
+        "jaccard" => jaccard(o, mut out)?
+        "count" => count(o, mut out)?
+        "topk" => topk(o, mut out)?
+        "contain" => contain(o, mut out)?
+        "minhash" => minhash(o, mut out)?
+        "weighted" => weighted(o, mut out)?
+        "nearest" => nearest(o, mut out)?
+        "params" => {
+            let (b, r) = LshOptions { threshold: o.threshold, num_perm: o.text.num_perm, weights: o.weights, params: o.params }.resolve()?
+            out.write_str("$b $r\n")?
+        }
+        _ => fail Misuse { why: "unknown command $command" }
+    }
+}
+
+priv fn inputs(o: Options) -> Vec<str> { if o.files.len() == 0 { ["-"] } else { o.files.clone() } }
+
+/// The two files of a command that needs an index and queries.
+priv fn two(o: Options, command: str) -> (str, str) fails { Misuse } {
+    if o.files.len() != 2 { fail Misuse { why: "$command needs two files" } }
+    (o.files[0].clone(), o.files[1].clone())
+}
+
+/// The files under `path`, by name. Links to folders are not followed.
+priv fn walk(path: str, top: bool, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = if top { std.sys.Fs.resolve(path)? } else { path.clone() }
+    let st = std.sys.Fs.stat(real)?
+    if !(st.kind is .Dir) { out.push(path.clone()); return }
+    let entries = std.sys.Fs.list(path)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let next = if path.ends_with("/") { "$path${e.name}" } else { "$path/${e.name}" }
+        if e.kind is .Dir { walk(next, false, mut out)? } else if e.kind is .File { out.push(next) }
+    }
+}
+
+/// Where a line came from: its number, after the file's name if there are several.
+priv struct Places { names: Vec<str>, first: Vec<u64> = [] }
+
+priv fn Places.show(p: Places, id: u64) -> str {
+    let at = p.first.len() - 1
+    while p.first[at] > id { at -= 1 }
+    let line = id - p.first[at] + 1
+    if p.names.len() == 1 { "$line" } else { "${p.names[at]}:$line" }
+}
+
+priv fn dups(o: Options, mut out: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let f = Finder.new(DupOptions {
+        text: o.text, threshold: o.threshold, weights: o.weights, params: o.params, exact: o.exact, unique: o.unique, groups: o.groups
+    })?
+    let names = inputs(o)
+    let found: Vec<Match> = []
+    let groups = Groups {}
+    let total: u64 = 0
+    if o.whole {
+        let files: Vec<str> = []
+        for name in names { walk(name, true, mut files)? }
+        let raw = std.bytes.Bytes.new()
+        for name in files {
+            raw.clear()
+            std.sys.Fs.read_into(name, mut raw)?
+            f.add(raw.view_of(), mut found)
+            if o.unique { if found.len() == 0 { out.write_str("$name\n")? } }
+            else if o.groups { groups.add(); for m in found { groups.join(m.id, total) } }
+            else { for m in found { out.write_str("${files[m.id]}\t$name\t${m.score}\n")? } }
+            total += 1
+        }
+        if o.groups { write_groups(mut groups, { id => files[id].clone() }, mut out)? }
+        return
+    }
+    let places = Places { names: names.clone() }
+    for name in names {
+        places.first.push(total)
+        each_line(name, { line =>
+            f.add(line, mut found)
+            if o.unique {
+                if found.len() == 0 { out.write_bytes(line)?; out.write_byte('\n')? }
+            } else if o.groups { groups.add(); for m in found { groups.join(m.id, total) } }
+            else { for m in found { out.write_str("${places.show(m.id)}\t${places.show(total)}\t${m.score}\n")? } }
+            total += 1
+        })?
+    }
+    if o.groups { write_groups(mut groups, { id => places.show(id) }, mut out)? }
+}
+
+priv fn write_groups(mut groups: Groups, show: u64 -> str, mut out: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for g in groups.list() {
+        for i in 0..g.len() {
+            if i > 0 { out.write_byte('\t')? }
+            out.write_str(show(g[i]))?
+        }
+        out.write_byte('\n')?
+    }
+}
+
+/// Fills `m` with the signature of a text. Returns whether it has any pieces.
+priv fn sign(mut m: MinHash, p: Permutations, text: [u8], o: Shingling, mut join: std.bytes.Bytes) -> bool {
+    m.clear()
+    shingles(text, o, mut join, { piece => m.add(p, p.hash(piece)) })
+}
+
+priv fn seen(o: Options, mut out: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let fresh = BloomOptions { threshold: o.threshold, num_perm: o.text.num_perm, n: o.expect, fp: o.fp, weights: o.weights, params: o.params }
+    let index = if o.index != "" && std.sys.Fs.exists(o.index)? { MinHashLshBloom.load(o.index)? } else { MinHashLshBloom.new(fresh)? }
+    let p = Permutations.new(o.text.num_perm, o.text.seed, o.text.scheme)?
+    let m = MinHash.new(p)
+    let join = std.bytes.Bytes.new()
+    for name in inputs(o) {
+        each_line(name, { line =>
+            if sign(mut m, p, line, o.text.shingling, mut join) {
+                if index.query(m)? { return }
+                index.insert(m)?
+            }
+            out.write_bytes(line)?
+            out.write_byte('\n')?
+        })?
+    }
+    if o.index != "" { index.save(o.index)? }
+}
+
+priv fn jaccard(o: Options, mut out: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { Misuse, Invalid, std.sys.IoError } {
+    let (a, b) = two(o, "jaccard")?
+    let p = Permutations.new(o.text.num_perm, o.text.seed, o.text.scheme)?
+    let join = std.bytes.Bytes.new()
+    let ms: Vec<MinHash> = []
+    let sets: Vec<Vec<u64>> = []
+    for name in [a, b] {
+        let raw = std.sys.Fs.read(name)?
+        let m = MinHash.new(p)
+        let set: Vec<u64> = []
+        let _ = shingles(raw, o.text.shingling, mut join, { piece =>
+            m.add(p, p.hash(piece))
+            set.push(sha1_hash64(piece))
+        })
+        set.sort_unstable()
+        set.dedup()
+        ms.push(m)
+        sets.push(set)
+    }
+    out.write_str("${ms[0].jaccard(ms[1])?}\t${exact_jaccard(sets[0], sets[1])}\n")?
+}
+
+priv fn count(o: Options, mut out: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let h = hll_new(o.precision, o.plus)?
+    for name in inputs(o) { each_line(name, { line => h.update(line) })? }
+    if h.is_near_threshold() {
+        std.sys.Stdio.eprintln("Warning: estimate is close to error correction threshold. Output may not satisfy HyperLogLog accuracy guarantee.")
+    }
+    out.write_str("${h.count()}\n")?
+}
+
+priv fn topk(o: Options, mut out: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { Misuse, Invalid, std.sys.IoError } {
+    let (a, b) = two(o, "topk")?
+    let p = Permutations.new(o.text.num_perm, o.text.seed, o.text.scheme)?
+    let m = MinHash.new(p)
+    let join = std.bytes.Bytes.new()
+    let forest: MinHashLshForest<u64> = MinHashLshForest.new(o.text.num_perm, o.trees)?
+    let line_no: u64 = 0
+    each_line(a, { line =>
+        line_no += 1
+        if sign(mut m, p, line, o.text.shingling, mut join) { forest.add(line_no, m)? }
+    })?
+    forest.index()
+    line_no = 0
+    each_line(b, { line =>
+        line_no += 1
+        if sign(mut m, p, line, o.text.shingling, mut join) {
+            for x in forest.query_ranked(m, o.top, if o.candidates == 0 { 2 * o.top } else { o.candidates })? {
+                out.write_str("$line_no\t${x.0}\t${x.1}\n")?
+            }
+        }
+    })?
+}
+
+/// The signature of a text and its number of distinct pieces.
+priv fn sized(mut m: MinHash, p: Permutations, text: [u8], o: Shingling, mut join: std.bytes.Bytes) -> u64 {
+    m.clear()
+    let set: Set<u64> = Set.new()
+    let _ = shingles(text, o, mut join, { piece =>
+        m.add(p, p.hash(piece))
+        let _ = set.insert(sha1_hash64(piece))
+    })
+    set.len()
+}
+
+priv fn contain(o: Options, mut out: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { Misuse, Invalid, std.sys.IoError } {
+    let (a, b) = two(o, "contain")?
+    let p = Permutations.new(o.text.num_perm, o.text.seed, o.text.scheme)?
+    let m = MinHash.new(p)
+    let join = std.bytes.Bytes.new()
+    let e: MinHashLshEnsemble<u64> = MinHashLshEnsemble.new(EnsembleOptions {
+        threshold: o.threshold, num_perm: o.text.num_perm, num_part: o.parts, m: if o.m == 0 { 8 } else { o.m }, weights: o.weights
+    })?
+    let entries: Vec<(u64, MinHash, u64)> = []
+    let line_no: u64 = 0
+    each_line(a, { line =>
+        line_no += 1
+        let size = sized(mut m, p, line, o.text.shingling, mut join)
+        if size > 0 { entries.push((line_no, m.clone(), size)) }
+    })?
+    if entries.len() == 0 { return }
+    e.index(entries)?
+    line_no = 0
+    each_line(b, { line =>
+        line_no += 1
+        let size = sized(mut m, p, line, o.text.shingling, mut join)
+        if size > 0 {
+            let found = e.query(m, size)?
+            found.sort_unstable()
+            for x in found { out.write_str("$line_no\t$x\n")? }
+        }
+    })?
+}
+
+priv fn write_hex(d: [u8], mut out: std.io.StdoutWriter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let digits: [u8] = "0123456789abcdef"
+    for c in d {
+        out.write_byte(digits[(c >> 4).to_u64()])?
+        out.write_byte(digits[(c & 15).to_u64()])?
+    }
+}
+
+priv fn minhash(o: Options, mut out: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let p = Permutations.new(o.text.num_perm, o.text.seed, o.text.scheme)?
+    let m = MinHash.new(p)
+    let join = std.bytes.Bytes.new()
+    for name in inputs(o) {
+        each_line(name, { line =>
+            let _ = sign(mut m, p, line, o.text.shingling, mut join)
+            if o.bits is .Some(b) { write_hex(BBitMinHash.new(m, b, 0.0)?.serialize()?, mut out)? }
+            else if o.hex { write_hex(m.serialize(.Native), mut out)? }
+            else {
+                for i in 0..m.len() {
+                    if i > 0 { out.write_byte(' ')? }
+                    out.write_str("${m.at(i)}")?
+                }
+            }
+            out.write_byte('\n')?
+        })?
+    }
+}
+
+/// The numbers of a line, with white space or commas between them.
+priv fn numbers(line: [u8], name: str, line_no: u64) -> Vec<f64> fails { Misuse } {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && (is_space(line[i]) || line[i] == ',') { i += 1 }
+        let from = i
+        while i < line.len() && !is_space(line[i]) && line[i] != ',' { i += 1 }
+        if i > from {
+            let v = std.text.from_utf8_lossy(line[from..i])
+            out.push(std.num.parse_f64(v) catch { _ => fail Misuse { why: "$name line $line_no: \"$v\" is not a number" } })
+        }
+    }
+    out
+}
+
+priv fn weighted(o: Options, mut out: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { Misuse, Invalid, std.sys.IoError } {
+    let g: Option<WeightedMinHashGenerator> = .None
+    for name in inputs(o) {
+        let line_no: u64 = 0
+        each_line(name, { line =>
+            line_no += 1
+            let v = numbers(line, name, line_no)?
+            if v.len() == 0 { return }
+            if g is .None { g = .Some(WeightedMinHashGenerator.new(v.len(), o.text.num_perm, o.text.seed)?) }
+            if g is .Some(maker) {
+                let m = maker.minhash(v)?
+                for i in 0..m.len() {
+                    if i > 0 { out.write_byte(' ')? }
+                    out.write_str("${m.samples[i].k}:${m.samples[i].t}")?
+                }
+                out.write_byte('\n')?
+            }
+        })?
+    }
+}
+
+priv fn nearest(o: Options, mut out: std.io.StdoutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { Misuse, Invalid, std.sys.IoError } {
+    let (a, b) = two(o, "nearest")?
+    let metric: fn([f64], [f64]) -> f64 = match o.metric {
+        "euclidean" => euclidean
+        "cosine" => cosine
+        _ => fail Misuse { why: "--metric must be euclidean or cosine" }
+    }
+    let g: Hnsw<u64> = Hnsw.new(metric, HnswOptions { m: if o.m == 0 { 16 } else { o.m }, ef_construction: o.ef, seed: o.text.seed })?
+    let dim: u64 = 0
+    let line_no: u64 = 0
+    each_line(a, { line =>
+        line_no += 1
+        let v = numbers(line, a, line_no)?
+        if v.len() == 0 { return }
+        if dim == 0 { dim = v.len() }
+        same_length(v.len(), dim, a, line_no)?
+        g.insert(line_no, v)
+    })?
+    if g.len() == 0 { return }
+    let size = dim
+    line_no = 0
+    each_line(b, { line =>
+        line_no += 1
+        let v = numbers(line, b, line_no)?
+        if v.len() == 0 { return }
+        same_length(v.len(), size, b, line_no)?
+        write_nearest(mut g, v, line_no, o.top, mut out)?
+    })?
+}
+
+priv fn same_length(len: u64, dim: u64, name: str, line_no: u64) fails { Misuse } {
+    if len != dim { fail Misuse { why: "$name line $line_no has $len numbers instead of $dim" } }
+}
+
+priv fn write_nearest(mut g: Hnsw<u64>, point: [f64], line_no: u64, top: u64, mut out: std.io.StdoutWriter) needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    for x in g.query(point, top)? { out.write_str("$line_no\t${x.0}\t${x.1}\n")? }
+}
