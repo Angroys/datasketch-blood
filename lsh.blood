@@ -1,0 +1,466 @@
+/// MinHash LSH: an index that finds the sets whose Jaccard similarity to a query is likely above a
+/// threshold, without comparing the query to every set.
+namespace datasketch
+
+/// A signature that can be indexed: rows of equal width.
+pub trait Rows {
+    /// The number of rows.
+    fn rows(s: Self) -> u64
+    /// How many 32-bit words a row takes.
+    fn width(s: Self) -> u64
+    /// Appends the rows, the high word of each value first.
+    fn put_words(s: Self, mut out: Vec<u32>)
+    /// The permutation scheme, if the signature has one.
+    fn family(s: Self) -> Option<Scheme>
+}
+
+impl Rows for MinHash {
+    fn rows(s: Self) -> u64 { s.len() }
+    fn width(s: Self) -> u64 { if s.scheme is .Affine32 { 1 } else { 2 } }
+    fn put_words(s: Self, mut out: Vec<u32>) {
+        if s.scheme is .Affine32 { for v in s.v32 { out.push(v) } } else { for v in s.v64 { put_wide(mut out, v) } }
+    }
+    fn family(s: Self) -> Option<Scheme> { .Some(s.scheme) }
+}
+
+impl Rows for WeightedMinHash {
+    fn rows(s: Self) -> u64 { s.len() }
+    fn width(s: Self) -> u64 { 4 }
+    fn put_words(s: Self, mut out: Vec<u32>) {
+        for x in s.samples {
+            put_wide(mut out, bits_of(x.k))
+            put_wide(mut out, bits_of(x.t))
+        }
+    }
+    fn family(s: Self) -> Option<Scheme> { .None }
+}
+
+/// The two's complement of `x`.
+priv fn bits_of(x: i64) -> u64 { if x >= 0 { x.to_u64() } else { std.u64.MAX - (-(x + 1)).to_u64() } }
+
+priv fn put_wide(mut out: Vec<u32>, v: u64) {
+    out.push((v >> 32).to_u32())
+    out.push((v & 0xffff_ffff).to_u32())
+}
+
+/// The number of bands and rows per band that minimize the weighted sum of the chances of a false positive and
+/// a false negative, by trying them all.
+pub fn optimal_param(threshold: f64, num_perm: u64, fp_weight: f64, fn_weight: f64) -> (u64, u64) {
+    let least = std.f64.INFINITY
+    let best: (u64, u64) = (0, 0)
+    for b in 1..num_perm + 1 {
+        for r in 1..num_perm / b + 1 {
+            let fp = integrate(0.0, threshold, { s => 1.0 - powi(1.0 - powi(s, r), b) })
+            let fnn = integrate(threshold, 1.0, { s => 1.0 - (1.0 - powi(1.0 - powi(s, r), b)) })
+            let error = fp * fp_weight + fnn * fn_weight
+            if error < least {
+                least = error
+                best = (b, r)
+            }
+        }
+    }
+    best
+}
+
+priv fn check_weights_sum(threshold: f64, num_perm: u64, weights: (f64, f64)) fails { Invalid } {
+    if !(threshold >= 0.0 && threshold <= 1.0) { fail Invalid { why: "threshold must be in [0.0, 1.0]" } }
+    if num_perm < 2 { fail Invalid { why: "Too few permutation functions" } }
+    if !(weights.0 >= 0.0 && weights.0 <= 1.0 && weights.1 >= 0.0 && weights.1 <= 1.0) { fail Invalid { why: "Weight must be in [0.0, 1.0]" } }
+    if weights.0 + weights.1 != 1.0 { fail Invalid { why: "Weights must sum to 1.0" } }
+}
+
+fn even_weights() -> (f64, f64) { (0.5, 0.5) }
+
+/// The settings of an index.
+pub struct LshOptions {
+    pub threshold: f64 = 0.9
+    pub num_perm: u64 = 128
+    /// The importance of avoiding false positives and false negatives; they sum to 1.
+    pub weights: (f64, f64) = even_weights()
+    /// The number of bands and the rows per band, instead of finding the best for the threshold.
+    pub params: Option<(u64, u64)> = .None
+}
+
+/// Checks the settings and returns the bands and rows to use.
+pub fn LshOptions.resolve(o: LshOptions) -> (u64, u64) fails { Invalid } {
+    check_weights_sum(o.threshold, o.num_perm, o.weights)?
+    let (b, r) = match o.params {
+        .Some(p) => {
+            if p.1 < 1 { fail Invalid { why: "The number of rows in params must be positive" } }
+            if p.0 > o.num_perm || p.0 * p.1 > o.num_perm {
+                fail Invalid { why: "The product of b and r in params is ${p.0} * ${p.1} = ${p.0 * p.1} -- it must be less than num_perm ${o.num_perm}. Did you forget to specify num_perm?" }
+            }
+            p
+        }
+        .None => optimal_param(o.threshold, o.num_perm, o.weights.0, o.weights.1)
+    }
+    if b < 2 { fail Invalid { why: "The number of bands are too small (b < 2)" } }
+    (b, r)
+}
+
+/// Entries per block. Blocks never move, so a growing index does not hold two copies of itself.
+priv const BLOCK: u64 = 1024
+
+/// Signatures in `b` hash tables, one per band. Entries are numbers; a bucket is a chain through `next`, and a
+/// table slot holds the number of the bucket's first entry plus one.
+pub struct Bands {
+    pub b: u64,
+    pub r: u64,
+    /// Words per row, and words stored per entry.
+    priv width: u64,
+    priv stride: u64,
+    priv words: Vec<Vec<u32>> = [],
+    priv next: Vec<Vec<u32>> = [],
+    priv tables: Vec<Vec<u32>> = [],
+    /// Buckets in each table.
+    priv used: Vec<u64> = [],
+    priv len: u64 = 0,
+    priv free: Vec<u32> = [],
+}
+
+/// An empty index of entries of `rows` rows, of which the first `b * r` are used for the tables.
+pub fn Bands.new(b: u64, r: u64, width: u64, rows: u64) -> Bands {
+    let t = Bands { b, r, width, stride: rows * width }
+    for _ in 0..b {
+        t.tables.push(Vec.filled(16, 0))
+        t.used.push(0)
+    }
+    t
+}
+
+/// The stored words of an entry.
+pub fn Bands.entry(t: Bands, id: u64) -> [u32] {
+    let from = id % BLOCK * t.stride
+    t.words[id / BLOCK][from..from + t.stride]
+}
+
+@overflow(wrap)
+priv fn hash_words(ws: [u32]) -> u64 {
+    let h: u64 = 0x9e37_79b9_7f4a_7c15
+    for w in ws {
+        h = (h ^ w.to_u64()) * 0xff51_afd7_ed55_8ccd
+        h = h ^ (h >> 32)
+    }
+    h
+}
+
+/// The slot of the bucket with these words in table `band`, or the empty slot where it belongs.
+priv fn Bands.slot(t: Bands, band: u64, key: [u32]) -> u64 {
+    let size = key.len()
+    let from = band * size
+    let mask = t.tables[band].len() - 1
+    let at = hash_words(key) & mask
+    while true {
+        let head = t.tables[band][at]
+        if head == 0 { return at }
+        let e = t.entry(head.to_u64() - 1)
+        if e[from..from + size].eq(key) { return at }
+        at = (at + 1) & mask
+    }
+    at
+}
+
+priv fn Bands.link(t: Bands, id: u64, band: u64) -> u32 { t.next[id / BLOCK][id % BLOCK * t.b + band] }
+
+priv fn Bands.set_link(mut t: Bands, id: u64, band: u64, to: u32) {
+    let at = id % BLOCK * t.b + band
+    t.next[id / BLOCK][at] = to
+}
+
+priv fn Bands.grow(mut t: Bands, band: u64) {
+    let old = std.mem.take(mut t.tables[band])
+    let size = t.r * t.width
+    let from = band * size
+    let mask = old.len() * 2 - 1
+    let table: Vec<u32> = Vec.filled(old.len() * 2, 0)
+    for head in old {
+        if head == 0 { continue }
+        let e = t.entry(head.to_u64() - 1)
+        let at = hash_words(e[from..from + size]) & mask
+        while table[at] != 0 { at = (at + 1) & mask }
+        table[at] = head
+    }
+    t.tables[band] = table
+}
+
+/// Adds an entry and returns its number. With `collect`, `hits` gets every entry it shares a bucket with,
+/// possibly several times.
+pub fn Bands.insert(mut t: Bands, words: [u32], collect: bool, mut hits: Vec<u32>) -> u64 requires words.len() == t.stride {
+    let id = t.len
+    if (try t.free.pop()).ok() is .Some(old) {
+        id = old.to_u64()
+        let at = id % BLOCK * t.stride
+        for i in 0..words.len() { t.words[id / BLOCK][at + i] = words[i] }
+    } else {
+        if id % BLOCK == 0 {
+            // The first block starts small and grows; the others are made in full.
+            t.words.push(if id == 0 { [] } else { Vec.with_capacity(BLOCK * t.stride) })
+            t.next.push(if id == 0 { [] } else { Vec.with_capacity(BLOCK * t.b) })
+        }
+        for w in words { t.words[id / BLOCK].push(w) }
+        for _ in 0..t.b { t.next[id / BLOCK].push(0) }
+        t.len += 1
+    }
+    let size = t.r * t.width
+    for band in 0..t.b {
+        let key: [u32] = words[band * size..band * size + size]
+        let at = t.slot(band, key)
+        let head = t.tables[band][at]
+        if head == 0 {
+            t.tables[band][at] = id.to_u32() + 1
+            t.set_link(id, band, 0)
+            t.used[band] = t.used[band] + 1
+            if t.used[band] * 4 > t.tables[band].len() * 3 { t.grow(band) }
+        } else {
+            if collect { t.follow(head, band, mut hits) }
+            let second = t.link(head.to_u64() - 1, band)
+            t.set_link(id, band, second)
+            t.set_link(head.to_u64() - 1, band, id.to_u32() + 1)
+        }
+    }
+    id
+}
+
+priv fn Bands.follow(t: Bands, head: u32, band: u64, mut hits: Vec<u32>) {
+    let e = head
+    while e != 0 {
+        hits.push(e - 1)
+        e = t.link(e.to_u64() - 1, band)
+    }
+}
+
+/// Every entry that shares a bucket with these words in the first `bands` tables, possibly several times.
+pub fn Bands.find(t: Bands, words: [u32], bands: u64, mut hits: Vec<u32>) {
+    let size = t.r * t.width
+    for band in 0..bands {
+        let key: [u32] = words[band * size..band * size + size]
+        t.follow(t.tables[band][t.slot(band, key)], band, mut hits)
+    }
+}
+
+/// Takes an entry out; its number is used again.
+pub fn Bands.remove(mut t: Bands, id: u64) {
+    let size = t.r * t.width
+    let words = t.entry(id).to_vec()
+    let mark = id.to_u32() + 1
+    for band in 0..t.b {
+        let at = t.slot(band, words[band * size..band * size + size])
+        let after = t.link(id, band)
+        let e = t.tables[band][at]
+        if e != mark {
+            while t.link(e.to_u64() - 1, band) != mark { e = t.link(e.to_u64() - 1, band) }
+            t.set_link(e.to_u64() - 1, band, after)
+        } else if after != 0 { t.tables[band][at] = after } else { t.close_gap(band, at) }
+    }
+    t.free.push(id.to_u32())
+}
+
+/// Empties a slot and moves later buckets up so that a search never stops too early.
+priv fn Bands.close_gap(mut t: Bands, band: u64, slot: u64) {
+    let size = t.r * t.width
+    let from = band * size
+    let mask = t.tables[band].len() - 1
+    let hole = slot
+    let at = (slot + 1) & mask
+    while t.tables[band][at] != 0 {
+        let e = t.entry(t.tables[band][at].to_u64() - 1)
+        let home = hash_words(e[from..from + size]) & mask
+        // A bucket may move into the hole if its home is not between the hole and where it is now.
+        if ((at + mask + 1 - home) & mask) >= ((at + mask + 1 - hole) & mask) {
+            t.tables[band][hole] = t.tables[band][at]
+            hole = at
+        }
+        at = (at + 1) & mask
+    }
+    t.tables[band][hole] = 0
+    t.used[band] = t.used[band] - 1
+}
+
+/// The index with keys of your own. Everything is in memory.
+pub struct MinHashLsh<K> {
+    pub b: u64,
+    pub r: u64,
+    /// The length of the signatures.
+    pub h: u64,
+    priv scheme: Option<Scheme> = .None,
+    priv bands: Option<Bands> = .None,
+    priv ids: Map<K, u32>,
+    priv names: Vec<Option<K>> = [],
+    /// Whether a key may be stored more than once.
+    priv loose: bool = false,
+    priv asked: Vec<Vec<u32>> = [],
+}
+
+pub fn MinHashLsh.new<K: Eq + Hash>(o: LshOptions) -> MinHashLsh<K> fails { Invalid } {
+    let (b, r) = o.resolve()?
+    MinHashLsh<K> { b, r, h: o.num_perm, ids: Map.new() }
+}
+
+/// Checks a signature against the index and returns the words of its used rows.
+priv fn lsh_words<K, S: Rows>(t: MinHashLsh<K>, s: S) -> Vec<u32> fails { Invalid } {
+    if s.rows() != t.h { fail Invalid { why: "Expecting minhash with length ${t.h}, got ${s.rows()}" } }
+    if t.scheme is .Some(known) && s.family() is .Some(given) && known != given { fail scheme_clash(given, known) }
+    if t.bands is .Some(bands) && bands.width != s.width() { fail Invalid { why: "Cannot mix MinHash and Weighted MinHash in one index" } }
+    let words: Vec<u32> = Vec.with_capacity(s.rows() * s.width())
+    s.put_words(mut words)
+    words.truncate(t.b * t.r * s.width())
+    words
+}
+
+fn scheme_clash(given: Scheme, known: Scheme) -> Invalid {
+    Invalid { why: "MinHash scheme '${given.name()}' does not match scheme '${known.name()}' of the MinHash previously given to this index" }
+}
+
+/// Adds a set under a key that is not in the index yet.
+pub fn MinHashLsh.insert<K: Eq + Hash + Clone, S: Rows>(mut t: MinHashLsh<K>, key: K, s: S) fails { Invalid } {
+    if t.ids.contains(key) { fail Invalid { why: "The given key already exists" } }
+    t.insert_unchecked(key, s)?
+}
+
+/// Adds a set without looking for its key. A key added twice is found by both sets.
+pub fn MinHashLsh.insert_unchecked<K: Eq + Hash + Clone, S: Rows>(mut t: MinHashLsh<K>, key: K, s: S) fails { Invalid } {
+    let words = lsh_words(t, s)?
+    if s.family() is .Some(f) { t.scheme = .Some(f) }
+    t.add_words(key, words, s.width())
+}
+
+priv fn MinHashLsh.add_words<K: Eq + Hash + Clone>(mut t: MinHashLsh<K>, key: K, words: [u32], width: u64) {
+    let bands = std.mem.replace(mut t.bands, .None) ?? Bands.new(t.b, t.r, width, t.b * t.r)
+    let none: Vec<u32> = []
+    let id = bands.insert(words, false, mut none)
+    t.bands = .Some(bands)
+    if id == t.names.len() { t.names.push(.Some(key.clone())) } else { t.names[id] = .Some(key.clone()) }
+    if t.ids.contains(key) { t.loose = true } else { t.ids.insert(key.clone(), id.to_u32()) }
+}
+
+/// The keys of these entries, in the order they were added, each once.
+priv fn MinHashLsh.keys_of<K: Eq + Hash + Clone>(t: MinHashLsh<K>, move hits: Vec<u32>) -> Vec<K> {
+    hits.sort_unstable()
+    let out: Vec<K> = []
+    let seen: Set<K> = Set.new()
+    for i in 0..hits.len() {
+        if i > 0 && hits[i] == hits[i - 1] { continue }
+        if t.names[hits[i].to_u64()] is .Some(key) {
+            if !t.loose || seen.insert(key.clone()) { out.push(key.clone()) }
+        }
+    }
+    out
+}
+
+/// The keys of the sets that are likely more similar than the threshold.
+pub fn MinHashLsh.query<K: Eq + Hash + Clone, S: Rows>(t: MinHashLsh<K>, s: S) -> Vec<K> fails { Invalid } { t.query_bands(s, t.b)? }
+
+/// Like `query`, with the first `b` bands only.
+pub fn MinHashLsh.query_bands<K: Eq + Hash + Clone, S: Rows>(t: MinHashLsh<K>, s: S, b: u64) -> Vec<K> fails { Invalid } {
+    t.keys_of(t.hits(s, b)?)
+}
+
+priv fn MinHashLsh.hits<K, S: Rows>(t: MinHashLsh<K>, s: S, b: u64) -> Vec<u32> fails { Invalid } {
+    let words = lsh_words(t, s)?
+    if b > t.b { fail Invalid { why: "b must be less or equal to the number of hash tables" } }
+    let hits: Vec<u32> = []
+    if t.bands is .Some(bands) { bands.find(words, b, mut hits) }
+    hits
+}
+
+/// Remembers the result of a query for `collect_query_buffer`.
+pub fn MinHashLsh.add_to_query_buffer<K, S: Rows>(mut t: MinHashLsh<K>, s: S) fails { Invalid } {
+    let hits = t.hits(s, t.b)?
+    hits.sort_unstable()
+    t.asked.push(hits)
+}
+
+/// The keys that every remembered query found. Forgets the queries.
+pub fn MinHashLsh.collect_query_buffer<K: Eq + Hash + Clone>(mut t: MinHashLsh<K>) -> Vec<K> {
+    let asked = std.mem.take(mut t.asked)
+    if asked.len() == 0 { return [] }
+    let common = t.keys_of(asked[0].clone())
+    for i in 1..asked.len() {
+        let also: Set<K> = Set.new()
+        for key in t.keys_of(asked[i].clone()) { also.insert(key.clone()) }
+        let kept: Vec<K> = []
+        for key in common { if also.contains(key) { kept.push(key.clone()) } }
+        common = kept
+    }
+    common
+}
+
+pub fn MinHashLsh.contains<K: Eq + Hash>(t: MinHashLsh<K>, key: K) -> bool { t.ids.contains(key) }
+
+/// Takes a set out.
+pub fn MinHashLsh.remove<K: Eq + Hash>(mut t: MinHashLsh<K>, key: K) fails { Invalid } {
+    let .Some(id) = t.ids.remove(key) else { fail Invalid { why: "The given key does not exist" } }
+    let .Some(bands) = std.mem.replace(mut t.bands, .None) else { return }
+    bands.remove(id.to_u64())
+    t.bands = .Some(bands)
+    t.names[id.to_u64()] = .None
+}
+
+/// Takes everything out.
+pub fn MinHashLsh.clear<K: Eq + Hash>(mut t: MinHashLsh<K>) {
+    t.bands = .None
+    t.scheme = .None
+    t.ids = Map.new()
+    t.names = []
+    t.loose = false
+}
+
+/// The number of keys.
+pub fn MinHashLsh.count<K: Eq + Hash>(t: MinHashLsh<K>) -> u64 { t.ids.len() }
+
+pub fn MinHashLsh.is_empty<K: Eq + Hash>(t: MinHashLsh<K>) -> bool { t.ids.len() == 0 }
+
+/// Adds everything in the other index, which must have the same bands. With `check_overlap`, refuses if a key is
+/// in both.
+pub fn MinHashLsh.merge<K: Eq + Hash + Clone>(mut t: MinHashLsh<K>, o: MinHashLsh<K>, check_overlap: bool) fails { Invalid } {
+    if t.h != o.h || t.b != o.b || t.r != o.r { fail Invalid { why: "Cannot merge MinHashLSH with different initialization parameters." } }
+    if t.scheme is .Some(known) && o.scheme is .Some(given) && known != given {
+        fail Invalid { why: "Cannot merge MinHashLSH indexed with MinHash scheme '${given.name()}' into one indexed with scheme '${known.name()}'" }
+    }
+    let .Some(theirs) = o.bands else { return }
+    if t.bands is .Some(ours) && ours.width != theirs.width { fail Invalid { why: "Cannot mix MinHash and Weighted MinHash in one index" } }
+    if check_overlap {
+        for name in o.names { if name is .Some(key) && t.ids.contains(key) { fail Invalid { why: "The keys are overlapping, duplicate key exists." } } }
+    }
+    if t.scheme is .None { t.scheme = o.scheme }
+    for id in 0..o.names.len() { if o.names[id] is .Some(key) { t.add_words(key, theirs.entry(id), theirs.width) } }
+}
+
+/// For each band, its buckets: the hashed bytes, and how many keys share them.
+pub fn MinHashLsh.get_counts<K: Eq + Hash + Clone>(t: MinHashLsh<K>) -> Vec<Vec<(Vec<u8>, u64)>> {
+    let every: Vec<u32> = []
+    for id in 0..t.names.len() { if t.names[id].is_some() { every.push(id.to_u32()) } }
+    t.count_buckets(every)
+}
+
+/// Like `get_counts`, for some of the keys.
+pub fn MinHashLsh.get_subset_counts<K: Eq + Hash + Clone>(t: MinHashLsh<K>, keys: [K]) -> Vec<Vec<(Vec<u8>, u64)>> {
+    let some: Vec<u32> = []
+    for key in keys { if t.ids.lookup(key) is .Some(id) { some.push(id) } }
+    some.sort_unstable()
+    some.dedup()
+    t.count_buckets(some)
+}
+
+priv fn MinHashLsh.count_buckets<K>(t: MinHashLsh<K>, ids: [u32]) -> Vec<Vec<(Vec<u8>, u64)>> {
+    let out: Vec<Vec<(Vec<u8>, u64)>> = []
+    let .Some(bands) = t.bands else {
+        for _ in 0..t.b { out.push([]) }
+        return out
+    }
+    let size = t.r * bands.width
+    for band in 0..t.b {
+        let buckets: Map<Vec<u8>, u64> = Map.new()
+        for id in ids {
+            let e = bands.entry(id.to_u64())
+            let key: Vec<u8> = Vec.with_capacity(size * 4)
+            for w in e[band * size..band * size + size] { put(mut key, w.to_u64(), 4, .Big) }
+            let n = buckets.lookup(key) ?? 0
+            buckets.insert(key, n + 1)
+        }
+        let list: Vec<(Vec<u8>, u64)> = []
+        buckets.for_each { k, n => list.push((k.clone(), n)) }
+        out.push(list)
+    }
+    out
+}

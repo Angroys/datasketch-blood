@@ -1,0 +1,95 @@
+/// HNSW. The expected neighbours come from datasketch 2.1 (commit 9c34f2a) with the same seed and points.
+namespace datasketch
+
+/// The points of a small congruential generator.
+fn points(n: u64, seed: u64) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    let x = seed
+    for _ in 0..n {
+        let p: Vec<f64> = []
+        for _ in 0..3 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            p.push(((x >> 8) % 1000).to_f64() / 10.0)
+        }
+        out.push(p)
+    }
+    out
+}
+
+fn found(mut g: Hnsw<u64>) -> str fails { Invalid } {
+    let out = ""
+    let q = points(5, 99)
+    for i in 0..q.len() {
+        if i > 0 { out.push("|") }
+        let near = g.query(q[i], 5)?
+        for k in 0..near.len() {
+            if k > 0 { out.push(" ") }
+            out.push("${near[k].0}")
+        }
+    }
+    out
+}
+
+test "neighbours are the original's through a graph's life" {
+    let p = points(300, 1)
+    let g: Hnsw<u64> = Hnsw.new(euclidean, HnswOptions { m: 5, ef_construction: 20, seed: 3 })?
+    for i in 0..300 { g.insert(i, p[i]) }
+    assert found(mut g)? == "113 203 229 73 238|40 89 58 183 31|119 192 120 64 154|92 169 249 204 191|106 152 65 63 64"
+    for i in 0..100 { g.remove(i * 3, false)? }
+    let soft = "113 203 229 73 238|40 89 58 31 95|119 64 154 65 160|92 169 191 37 68|106 152 65 64 154"
+    assert found(mut g)? == soft && g.len() == 200
+    g.clean()?
+    assert found(mut g)? == soft
+    for i in 0..20 { g.insert(1 + i * 3, p[2 + i * 3]) }
+    assert found(mut g)? == "113 203 229 73 238|89 95 73 241 263|119 64 154 65 160|92 169 191 68 295|106 152 65 64 154"
+    for i in 0..50 { g.remove(2 + i * 3, true)? }
+    assert found(mut g)? == "203 229 73 238 289|73 241 263 176 244|64 154 160 190 187|169 191 295 263 214|106 152 64 154 287" && g.len() == 150
+    for i in 300..340 { g.insert(i, p[i - 300]) }
+    assert found(mut g)? == "203 229 73 238 289|331 321 73 241 263|64 154 315 160 190|169 191 337 295 324|106 152 64 154 306"
+}
+
+test "more neighbours than the construction width" {
+    let p = points(100, 5)
+    let g: Hnsw<u64> = Hnsw.new(euclidean, HnswOptions { ef_construction: 10 })?
+    for i in 0..100 { g.insert(i, p[i]) }
+    let near = g.query([0.0, 0.0, 0.0], 100)?
+    assert near.len() == 100
+    for i in 1..100 { assert near[i - 1].1 <= near[i].1 }
+}
+
+test "a deleted point is still a stepping stone" {
+    let g: Hnsw<u64> = Hnsw.new(euclidean, HnswOptions { m: 2, m0: 2 })?
+    for i in 0..3 { g.insert_with(i, [i.to_f64()], 200, .Some(0)) }
+    g.remove(1, false)?
+    assert g.query_with([0.0], 2, 2)? == [(0, 0.0), (2, 2.0)]
+    g.clean()?
+    assert g.query_with([0.0], 2, 2)? == [(0, 0.0), (2, 2.0)]
+}
+
+test "keys and points" {
+    let g: Hnsw<str> = Hnsw.new(euclidean, HnswOptions {})?
+    assert why(try g.query([0.0], 1)) == "Entry point not found."
+    for k in ["a", "b", "c", "d"] { g.insert(k, [k.len().to_f64()]) }
+    g.remove("b", false)?
+    g.remove("d", true)?
+    assert g.keys() == ["a", "c"] && !g.contains("b") && g.len() == 2
+    g.insert("b", [7.0])
+    assert g.get("b") == .Some([7.0]) && g.len() == 3
+    assert g.popitem(true, false)?.0 == "c"
+    assert g.popitem(false, true)?.0 == "a"
+    assert g.pop("zz", false)?.is_none()
+    assert (try g.remove("zz", false)).is_err()
+    let o: Hnsw<str> = Hnsw.new(euclidean, HnswOptions {})?
+    o.insert("x", [1.0])
+    let both = g.merge(o)
+    assert both.len() == 2 && g.len() == 1
+    g.remove("b", false)?
+    assert g.len() == 0 && g.keys().len() == 0
+    assert (try Hnsw.new<str>(euclidean, HnswOptions { m: 1 })).is_err()
+}
+
+test "other distances" {
+    assert cosine([1.0, 0.0], [0.0, 2.0]) == 1.0
+    assert cosine([1.0, 0.0], [3.0, 0.0]) == 0.0
+    assert mismatch([1.0, 2.0], [1.0, 3.0]) == 0.5
+}

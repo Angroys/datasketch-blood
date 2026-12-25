@@ -1,0 +1,423 @@
+/// HNSW: a graph index that finds the nearest neighbours of a point, for any distance.
+namespace datasketch
+
+/// The straight-line distance.
+pub fn euclidean(a: [f64], b: [f64]) -> f64 {
+    let t: f64 = 0.0
+    for i in 0..a.len() {
+        let d = a[i] - b[i]
+        t += d * d
+    }
+    t.sqrt()
+}
+
+/// One minus the cosine of the angle between two vectors.
+pub fn cosine(a: [f64], b: [f64]) -> f64 {
+    let dot: f64 = 0.0
+    let aa: f64 = 0.0
+    let bb: f64 = 0.0
+    for i in 0..a.len() {
+        dot += a[i] * b[i]
+        aa += a[i] * a[i]
+        bb += b[i] * b[i]
+    }
+    1.0 - dot / (aa.sqrt() * bb.sqrt())
+}
+
+/// One minus the share of equal positions: for the values of MinHash signatures.
+pub fn mismatch(a: [f64], b: [f64]) -> f64 {
+    let same: u64 = 0
+    for i in 0..a.len() { if a[i] == b[i] { same += 1 } }
+    1.0 - same.to_f64() / a.len().to_f64()
+}
+
+@derive(Copy)
+priv struct Edge { d: f64, id: u32 }
+
+priv struct Node<K> {
+    key: K,
+    point: Vec<f64>,
+    /// Marked as deleted, but still a stepping stone.
+    dead: bool = false,
+    /// Taken out of the graph. The number stays unused.
+    gone: bool = false,
+    /// The neighbours on each layer, from the bottom.
+    links: Vec<Vec<Edge>> = [],
+}
+
+/// The settings of a graph.
+pub struct HnswOptions {
+    /// Neighbours to keep per node, and on the bottom layer. The latter is `2 * m` if zero.
+    pub m: u64 = 16
+    pub m0: u64 = 0
+    /// Neighbours to consider while building.
+    pub ef_construction: u64 = 200
+    pub seed: u64 = 0
+}
+
+pub struct Hnsw<K> {
+    priv distance: fn([f64], [f64]) -> f64,
+    priv m: u64,
+    priv m0: u64,
+    priv ef: u64,
+    priv level_mult: f64,
+    priv nodes: Vec<Node<K>> = [],
+    priv ids: Map<K, u32>,
+    priv live: u64 = 0,
+    /// The number of layers, and the node searches start from.
+    priv layers: u64 = 0,
+    priv entry: u32 = 0,
+    priv random: Rng,
+    /// The search that last saw each node.
+    priv seen: Vec<u64> = [],
+    priv search: u64 = 0,
+}
+
+/// An empty graph for a distance. Two points at a distance of zero are the same.
+pub fn Hnsw.new<K: Eq + Hash>(distance: fn([f64], [f64]) -> f64, o: HnswOptions) -> Hnsw<K> fails { Invalid } {
+    if o.m <= 1 { fail Invalid { why: "m must be an integer greater than 1." } }
+    Hnsw<K> {
+        distance, m: o.m, m0: if o.m0 == 0 { 2 * o.m } else { o.m0 }, ef: o.ef_construction,
+        level_mult: 1.0 / o.m.to_f64().ln(), ids: Map.new(), random: Rng.new(o.seed)?,
+    }
+}
+
+/// The number of points.
+pub fn Hnsw.len<K>(g: Hnsw<K>) -> u64 { g.live }
+
+priv fn Hnsw.find<K: Eq + Hash>(g: Hnsw<K>, key: K) -> Option<u32> {
+    let .Some(id) = g.ids.lookup(key) else { return .None }
+    if g.nodes[id.to_u64()].dead { .None } else { .Some(id) }
+}
+
+pub fn Hnsw.contains<K: Eq + Hash>(g: Hnsw<K>, key: K) -> bool { g.find(key).is_some() }
+
+/// The point of a key.
+pub fn Hnsw.get<K: Eq + Hash>(g: Hnsw<K>, key: K) -> Option<Vec<f64>> {
+    let .Some(id) = g.find(key) else { return .None }
+    .Some(g.nodes[id.to_u64()].point.clone())
+}
+
+/// The keys, oldest first.
+pub fn Hnsw.keys<K: Clone>(g: Hnsw<K>) -> Vec<K> {
+    let out: Vec<K> = []
+    for n in g.nodes { if !n.dead && !n.gone { out.push(n.key.clone()) } }
+    out
+}
+
+priv fn Hnsw.gap<K>(g: Hnsw<K>, p: [f64], id: u32) -> f64 {
+    let f = g.distance
+    f(p, g.nodes[id.to_u64()].point)
+}
+
+priv fn Hnsw.has<K>(g: Hnsw<K>, id: u32, layer: u64) -> bool { layer < g.nodes[id.to_u64()].links.len() }
+
+priv fn Hnsw.width<K>(g: Hnsw<K>, layer: u64) -> u64 { if layer == 0 { g.m0 } else { g.m } }
+
+/// Starts a search and marks a node as seen.
+priv fn Hnsw.start<K>(mut g: Hnsw<K>) {
+    g.search += 1
+    while g.seen.len() < g.nodes.len() { g.seen.push(0) }
+}
+
+/// Whether this search sees the node for the first time.
+priv fn Hnsw.is_first<K>(mut g: Hnsw<K>, id: u32) -> bool {
+    if g.seen[id.to_u64()] == g.search { return false }
+    g.seen[id.to_u64()] = g.search
+    true
+}
+
+/// No node: ids stay below this.
+priv const NOBODY: u32 = 0xffff_ffff
+
+/// Walks to the closest node on a layer. `soft` allows deleted nodes as the answer; `skip` is never the answer.
+priv fn Hnsw.descend<K>(mut g: Hnsw<K>, p: [f64], from: Edge, layer: u64, soft: bool, skip: u32) -> Edge {
+    g.start()
+    let tie: u64 = 1
+    let heap: Vec<Item> = [Item { d: from.d, tie: 0, id: from.id }]
+    let _ = g.is_first(from.id)
+    let best = from
+    while heap.len() > 0 {
+        let c = heap_pop(mut heap)
+        if c.d > best.d { break }
+        for i in 0..g.nodes[c.id.to_u64()].links[layer].len() {
+            let id = g.nodes[c.id.to_u64()].links[layer][i].id
+            if !g.is_first(id) { continue }
+            let d = g.gap(p, id)
+            if d < best.d {
+                if (soft || !g.nodes[id.to_u64()].dead) && id != skip { best = Edge { d, id } }
+                heap_push(mut heap, Item { d, tie, id })
+                tie += 1
+            }
+        }
+    }
+    best
+}
+
+/// The `ef` closest nodes on a layer, in the order Python's heap leaves them.
+priv fn Hnsw.gather<K>(mut g: Hnsw<K>, p: [f64], from: [Edge], layer: u64, ef: u64, soft: bool, skip: u32) -> Vec<Edge> {
+    g.start()
+    let tie: u64 = 0
+    // `found` has the farthest node on top, so its distances are negative.
+    let found: Vec<Item> = []
+    let heap: Vec<Item> = []
+    for e in from {
+        found.push(Item { d: -e.d, tie, id: e.id })
+        heap.push(Item { d: e.d, tie, id: e.id })
+        let _ = g.is_first(e.id)
+        tie += 1
+    }
+    heapify(mut heap)
+    while heap.len() > 0 {
+        let c = heap_pop(mut heap)
+        let far = -found[0].d
+        if c.d > far && found.len() >= ef { break }
+        for i in 0..g.nodes[c.id.to_u64()].links[layer].len() {
+            let id = g.nodes[c.id.to_u64()].links[layer][i].id
+            if !g.is_first(id) { continue }
+            let d = g.gap(p, id)
+            let room = found.len() < ef
+            if !room && !(d <= far) { continue }
+            heap_push(mut heap, Item { d, tie, id })
+            tie += 1
+            if (!soft && g.nodes[id.to_u64()].dead) || id == skip { continue }
+            if room { heap_push(mut found, Item { d: -d, tie, id }) } else { heap_replace(mut found, Item { d: -d, tie, id }) }
+            tie += 1
+            far = -found[0].d
+        }
+    }
+    let out: Vec<Edge> = Vec.with_capacity(found.len())
+    for x in found { out.push(Edge { d: -x.d, id: x.id }) }
+    out
+}
+
+/// Keeps up to `most` neighbours: the closest ones that are not closer to a kept one than to the node.
+priv fn Hnsw.prune<K>(g: Hnsw<K>, move all: Vec<Edge>, most: u64) -> Vec<Edge> {
+    if all.len() < most { return all }
+    let heap: Vec<Item> = Vec.with_capacity(all.len())
+    for i in 0..all.len() { heap.push(Item { d: all[i].d, tie: i, id: all[i].id }) }
+    heapify(mut heap)
+    let kept: Vec<Edge> = []
+    while heap.len() > 0 && kept.len() < most {
+        let c = heap_pop(mut heap)
+        let good = true
+        for k in kept {
+            if g.gap(g.nodes[k.id.to_u64()].point, c.id) < c.d { good = false; break }
+        }
+        if good { kept.push(Edge { d: c.d, id: c.id }) }
+    }
+    kept
+}
+
+/// Adds a point, or moves the point of a key that is there.
+pub fn Hnsw.insert<K: Eq + Hash + Clone>(mut g: Hnsw<K>, key: K, point: [f64]) { g.insert_with(key, point, g.ef, .None) }
+
+/// Like `insert`, with the number of neighbours to consider and the top layer of the node.
+pub fn Hnsw.insert_with<K: Eq + Hash + Clone>(mut g: Hnsw<K>, key: K, point: [f64], ef: u64, level: Option<u64>) {
+    if g.ids.lookup(key) is .Some(id) {
+        if g.nodes[id.to_u64()].dead {
+            g.nodes[id.to_u64()].dead = false
+            g.live += 1
+        }
+        g.move_to(id, point, ef)
+        return
+    }
+    let top = match level {
+        .Some(l) => l
+        .None => (-g.random.unit().ln() * g.level_mult).to_u64()
+    }
+    let id = g.nodes.len().to_u32()
+    let links: Vec<Vec<Edge>> = []
+    for _ in 0..top + 1 { links.push([]) }
+    g.nodes.push(Node { key: key.clone(), point: point.to_vec(), links })
+    g.ids.insert(key.clone(), id)
+    g.live += 1
+    if g.layers > 0 {
+        let at = Edge { d: g.gap(point, g.entry), id: g.entry }
+        let layer = g.layers
+        while layer > top + 1 {
+            layer -= 1
+            at = g.descend(point, at, layer, true, NOBODY)
+        }
+        let near: Vec<Edge> = [at]
+        while layer > 0 {
+            layer -= 1
+            near = g.gather(point, near, layer, ef, true, NOBODY)
+            let chosen = g.prune(near.clone(), g.width(layer))
+            for e in chosen {
+                let back = g.nodes[e.id.to_u64()].links[layer].clone()
+                back.push(Edge { d: e.d, id })
+                let kept = g.prune(back, g.width(layer))
+                g.nodes[e.id.to_u64()].links[layer] = kept
+            }
+            g.nodes[id.to_u64()].links[layer] = chosen
+        }
+    }
+    if top + 1 > g.layers {
+        g.layers = top + 1
+        g.entry = id
+    }
+}
+
+/// Moves a node and mends the links around it.
+priv fn Hnsw.move_to<K: Eq + Hash>(mut g: Hnsw<K>, id: u32, point: [f64], ef: u64) {
+    g.nodes[id.to_u64()].point = point.to_vec()
+    if g.entry == id && g.ids.len() == 1 { return }
+    for layer in 0..g.layers {
+        if !g.has(id, layer) { break }
+        // The node, its neighbours and theirs.
+        g.start()
+        let around: Vec<u32> = [id]
+        let _ = g.is_first(id)
+        let mine = g.nodes[id.to_u64()].links[layer].clone()
+        for e in mine {
+            if g.is_first(e.id) { around.push(e.id) }
+            for i in 0..g.nodes[e.id.to_u64()].links[layer].len() {
+                let far = g.nodes[e.id.to_u64()].links[layer][i].id
+                if g.is_first(far) { around.push(far) }
+            }
+        }
+        for e in mine {
+            let most = std.num.min(ef, around.len() - 1)
+            let heap: Vec<Item> = []
+            let tie: u64 = 0
+            for c in around {
+                if c == e.id { continue }
+                let d = g.gap(g.nodes[c.to_u64()].point, e.id)
+                if heap.len() < most { heap_push(mut heap, Item { d: -d, tie, id: c }) } else if d < -heap[0].d {
+                    heap_replace(mut heap, Item { d: -d, tie, id: c })
+                } else { continue }
+                tie += 1
+            }
+            let near: Vec<Edge> = []
+            for x in heap { near.push(Edge { d: -x.d, id: x.id }) }
+            let kept = g.prune(near, g.width(layer))
+            g.nodes[e.id.to_u64()].links[layer] = kept
+        }
+    }
+    g.mend(id, ef, NOBODY)
+}
+
+/// Chooses the neighbours of a node again.
+priv fn Hnsw.mend<K>(mut g: Hnsw<K>, id: u32, ef: u64, skip: u32) {
+    let p = g.nodes[id.to_u64()].point.clone()
+    let near: Vec<Edge> = [Edge { d: g.gap(p, g.entry), id: g.entry }]
+    let layer = g.layers
+    while layer > 0 {
+        layer -= 1
+        if !g.has(id, layer) {
+            // Python continues from its last single node; above the node's own layers that is `near[0]`.
+            near = [g.descend(p, near[0], layer, true, skip)]
+            continue
+        }
+        near = g.gather(p, near, layer, ef + 1, true, skip)
+        let others: Vec<Edge> = []
+        for e in near { if e.id != id { others.push(e) } }
+        let kept = g.prune(others, g.width(layer))
+        g.nodes[id.to_u64()].links[layer] = kept
+    }
+}
+
+/// The `k` nearest points and their distances, nearest first.
+pub fn Hnsw.query<K: Clone>(mut g: Hnsw<K>, point: [f64], k: u64) -> Vec<(K, f64)> fails { Invalid } {
+    g.query_with(point, k, std.num.max(g.ef, k))?
+}
+
+/// Like `query`, with the number of neighbours to consider.
+pub fn Hnsw.query_with<K: Clone>(mut g: Hnsw<K>, point: [f64], k: u64, ef: u64) -> Vec<(K, f64)> fails { Invalid } {
+    if g.layers == 0 { fail Invalid { why: "Entry point not found." } }
+    let at = Edge { d: g.gap(point, g.entry), id: g.entry }
+    let layer = g.layers
+    while layer > 1 {
+        layer -= 1
+        at = g.descend(point, at, layer, false, NOBODY)
+    }
+    let near = g.gather(point, [at], 0, ef, false, NOBODY)
+    near.sort_by { a, b => if a.d < b.d { .Less } else if a.d > b.d { .Greater } else { .Equal } }
+    let out: Vec<(K, f64)> = []
+    for e in near { if out.len() < k { out.push((g.nodes[e.id.to_u64()].key.clone(), e.d)) } }
+    out
+}
+
+/// Deletes a point. By default it stays as a stepping stone for searches; `hard` takes it out and mends the links.
+pub fn Hnsw.remove<K: Eq + Hash>(mut g: Hnsw<K>, key: K, hard: bool) fails { Invalid } { g.remove_with(key, hard, g.ef)? }
+
+pub fn Hnsw.remove_with<K: Eq + Hash>(mut g: Hnsw<K>, key: K, hard: bool, ef: u64) fails { Invalid } {
+    let .Some(id) = g.ids.lookup(key) else { fail Invalid { why: "the key is not in the index" } }
+    if g.entry == id {
+        let next: Option<u32> = .None
+        while g.layers > 0 {
+            for i in 0..g.nodes.len() {
+                let n = i.to_u32()
+                if n != id && !g.nodes[i].dead && !g.nodes[i].gone && g.has(n, g.layers - 1) { next = .Some(n); break }
+            }
+            if next.is_some() { break }
+            // Only deleted nodes are left up here.
+            g.layers -= 1
+            for i in 0..g.nodes.len() { g.nodes[i].links.truncate(g.layers) }
+        }
+        let .Some(n) = next else { g.clear(); return }
+        g.entry = n
+    }
+    if !g.nodes[id.to_u64()].dead {
+        g.nodes[id.to_u64()].dead = true
+        g.live -= 1
+    }
+    if !hard { return }
+    let sources: Vec<u32> = []
+    for i in 0..g.nodes.len() {
+        let points = false
+        for layer in g.nodes[i].links { for e in layer { if e.id == id { points = true } } }
+        if points { sources.push(i.to_u32()) }
+    }
+    for n in sources { g.mend(n, ef, id) }
+    g.nodes[id.to_u64()].gone = true
+    g.nodes[id.to_u64()].links = []
+    g.nodes[id.to_u64()].point = []
+    let _ = g.ids.remove(key)
+}
+
+/// Takes out every point that `remove` only marked.
+pub fn Hnsw.clean<K: Eq + Hash + Clone>(mut g: Hnsw<K>) fails { Invalid } {
+    let marked: Vec<K> = []
+    for n in g.nodes { if n.dead && !n.gone { marked.push(n.key.clone()) } }
+    for key in marked { if g.ids.contains(key) { g.remove(key, true)? } }
+}
+
+/// Takes out everything. The random numbers go on.
+pub fn Hnsw.clear<K: Eq + Hash>(mut g: Hnsw<K>) {
+    g.nodes = []
+    g.ids = Map.new()
+    g.live = 0
+    g.layers = 0
+    g.entry = 0
+    g.seen = []
+}
+
+/// Takes out and returns a point.
+pub fn Hnsw.pop<K: Eq + Hash>(mut g: Hnsw<K>, key: K, hard: bool) -> Option<Vec<f64>> fails { Invalid } {
+    let .Some(p) = g.get(key) else { return .None }
+    g.remove(key, hard)?
+    .Some(p)
+}
+
+/// Takes out and returns the newest point, or the oldest.
+pub fn Hnsw.popitem<K: Eq + Hash + Clone>(mut g: Hnsw<K>, last: bool, hard: bool) -> (K, Vec<f64>) fails { Invalid } {
+    let keys = g.keys()
+    if keys.len() == 0 { fail Invalid { why: "popitem(): index is empty" } }
+    let key = keys[if last { keys.len() - 1 } else { 0 }].clone()
+    let point = g.pop(key, hard)? ?? []
+    (key, point)
+}
+
+/// Adds every point of the other graph.
+pub fn Hnsw.update<K: Eq + Hash + Clone>(mut g: Hnsw<K>, o: Hnsw<K>) {
+    for n in o.nodes { if !n.dead && !n.gone { g.insert(n.key.clone(), n.point.clone()) } }
+}
+
+/// A new graph with the points of both.
+pub fn Hnsw.merge<K: Eq + Hash + Clone>(g: Hnsw<K>, o: Hnsw<K>) -> Hnsw<K> {
+    let out = g.clone()
+    out.update(o)
+    out
+}

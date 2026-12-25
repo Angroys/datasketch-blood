@@ -1,0 +1,185 @@
+/// MinHash LSH Ensemble: finds the sets that contain most of a query set, whatever their size.
+namespace datasketch
+
+/// The bounds of each partition of the set sizes, chosen so that the expected number of false positives is
+/// lowest. `sizes` are distinct and sorted; `counts` says how many sets have each.
+pub fn optimal_partitions(sizes: [u64], counts: [u64], num_part: u64) -> Vec<(u64, u64)> requires sizes.len() > 0 && sizes.len() == counts.len() {
+    let n = sizes.len()
+    if num_part < 2 { return [(sizes[0], sizes[n - 1])] }
+    let out: Vec<(u64, u64)> = []
+    if num_part >= n {
+        for x in sizes { out.push((x, x)) }
+        return out
+    }
+    // cost[l * n + u]: the false positives of one partition from size l to size u.
+    let cost: Vec<f64> = Vec.filled(n * n, 0.0)
+    let parts: Vec<f64> = []
+    for l in 0..n {
+        for u in l..n {
+            parts.clear()
+            let top = sizes[u].to_f64()
+            for i in l..u + 1 { parts.push((top - sizes[i].to_f64()) / top * counts[i].to_f64()) }
+            cost[l * n + u] = sum(parts)
+        }
+    }
+    // best[p][u]: the least cost of p + 1 partitions up to size u, and where the last one but one ends.
+    let best: Vec<Vec<f64>> = []
+    let cut: Vec<Vec<u64>> = []
+    let first: Vec<f64> = []
+    for u in 0..n { first.push(cost[u]) }
+    best.push(first)
+    cut.push(Vec.filled(n, 0))
+    for p in 1..num_part {
+        let row: Vec<f64> = Vec.filled(n, std.f64.INFINITY)
+        let ends: Vec<u64> = Vec.filled(n, 0)
+        for u in p..n {
+            for v in p - 1..u {
+                let c = best[p - 1][v] + cost[(v + 1) * n + u]
+                if c < row[u] {
+                    row[u] = c
+                    ends[u] = v
+                }
+            }
+        }
+        best.push(row)
+        cut.push(ends)
+    }
+    let u = n - 1
+    let p = num_part - 1
+    while p > 0 {
+        let v = cut[p][u]
+        out.push((sizes[v + 1], sizes[u]))
+        u = v
+        p -= 1
+    }
+    out.push((sizes[0], sizes[u]))
+    out.reverse()
+    out
+}
+
+/// The settings of an ensemble.
+pub struct EnsembleOptions {
+    /// The share of the query that a set must contain.
+    pub threshold: f64 = 0.9
+    pub num_perm: u64 = 128
+    pub num_part: u64 = 16
+    /// The largest number of rows per band to try. More is more precise and takes more memory.
+    pub m: u64 = 8
+    pub weights: (f64, f64) = even_weights()
+}
+
+pub struct MinHashLshEnsemble<K> {
+    pub threshold: f64,
+    pub h: u64,
+    pub m: u64,
+    /// The best bands and rows for each ratio of set size to query size.
+    priv ratios: Vec<f64>,
+    priv params: Vec<(u64, u64)>,
+    /// The distinct numbers of rows, and an index for each in each partition.
+    priv rows: Vec<u64>,
+    priv indexes: Vec<Vec<MinHashLsh<K>>>,
+    /// The largest set of each partition in use.
+    priv uppers: Vec<u64> = [],
+}
+
+/// The best bands and rows for sets `ratio` times the size of the query.
+priv fn containment_param(threshold: f64, num_perm: u64, max_r: u64, ratio: f64, weights: (f64, f64)) -> (u64, u64) {
+    let least = std.f64.INFINITY
+    let best: (u64, u64) = (0, 0)
+    for b in 1..num_perm + 1 {
+        for r in 1..max_r + 1 {
+            if b * r > num_perm { break }
+            let fp = integrate(0.0, if ratio >= threshold { threshold } else { ratio }, { t => 1.0 - powi(1.0 - powi(t / (1.0 + ratio - t), r), b) })
+            let fnn: f64 = 0.0
+            if ratio >= threshold {
+                fnn = integrate(threshold, if ratio >= 1.0 { 1.0 } else { ratio }, { t => 1.0 - (1.0 - powi(1.0 - powi(t / (1.0 + ratio - t), r), b)) })
+            }
+            let error = fp * weights.0 + fnn * weights.1
+            if error < least {
+                least = error
+                best = (b, r)
+            }
+        }
+    }
+    best
+}
+
+pub fn MinHashLshEnsemble.new<K: Eq + Hash>(o: EnsembleOptions) -> MinHashLshEnsemble<K> fails { Invalid } {
+    check_weights_sum(o.threshold, o.num_perm, o.weights)?
+    if o.num_part < 1 { fail Invalid { why: "num_part must be at least 1" } }
+    if o.m < 2 || o.m > o.num_perm { fail Invalid { why: "m must be in the range of [2, num_perm]" } }
+    let ratios: Vec<f64> = []
+    let params: Vec<(u64, u64)> = []
+    let rows: Vec<u64> = []
+    for i in 0..10 {
+        let ratio = (if i == 9 { 5.0 } else { i.to_f64() * (10.0 / 9.0) - 5.0 }).exp()
+        let best = containment_param(o.threshold, o.num_perm, o.m, ratio, o.weights)
+        ratios.push(ratio)
+        params.push(best)
+        if !rows.contains(best.1) { rows.push(best.1) }
+    }
+    let indexes: Vec<Vec<MinHashLsh<K>>> = []
+    for _ in 0..o.num_part {
+        let part: Vec<MinHashLsh<K>> = []
+        for r in rows { part.push(MinHashLsh.new(LshOptions { num_perm: o.num_perm, params: .Some((o.num_perm / r, r)) })?) }
+        indexes.push(part)
+    }
+    MinHashLshEnsemble<K> { threshold: o.threshold, h: o.num_perm, m: o.m, ratios, params, rows, indexes }
+}
+
+/// Indexes sets, given as key, signature and size. Can be called once only.
+pub fn MinHashLshEnsemble.index<K: Eq + Hash + Clone>(mut e: MinHashLshEnsemble<K>, entries: [(K, MinHash, u64)]) fails { Invalid } {
+    if !e.is_empty() { fail Invalid { why: "Cannot call index again on a non-empty index" } }
+    for x in entries { if x.2 == 0 { fail Invalid { why: "Set size must be positive" } } }
+    if entries.len() == 0 { fail Invalid { why: "entries is empty" } }
+    let keys: Set<K> = Set.new()
+    let order: Vec<(u64, u64)> = []
+    for i in 0..entries.len() {
+        if entries[i].1.len() != e.h { fail Invalid { why: "Expecting minhash with length ${e.h}, got ${entries[i].1.len()}" } }
+        if !keys.insert(entries[i].0.clone()) { fail Invalid { why: "The given key already exists" } }
+        order.push((entries[i].2, i))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let sizes: Vec<u64> = []
+    let counts: Vec<u64> = []
+    for x in order {
+        if sizes.len() > 0 && sizes[sizes.len() - 1] == x.0 { counts[counts.len() - 1] = counts[counts.len() - 1] + 1 } else {
+            sizes.push(x.0)
+            counts.push(1)
+        }
+    }
+    e.uppers = []
+    for part in optimal_partitions(sizes, counts, e.indexes.len()) { e.uppers.push(part.1) }
+    let at: u64 = 0
+    for x in order {
+        if x.0 > e.uppers[at] { at += 1 }
+        for i in 0..e.rows.len() { e.indexes[at][i].insert(entries[x.1].0, entries[x.1].1)? }
+    }
+}
+
+/// The keys of the sets that likely contain more than the threshold of the query, a set of `size` values.
+pub fn MinHashLshEnsemble.query<K: Eq + Hash + Clone>(e: MinHashLshEnsemble<K>, s: MinHash, size: u64) -> Vec<K> fails { Invalid } {
+    if size == 0 { fail Invalid { why: "Query size must be positive" } }
+    let out: Vec<K> = []
+    for part in 0..e.uppers.len() {
+        let ratio = e.uppers[part].to_f64() / size.to_f64()
+        let i: u64 = 0
+        while i < 9 && e.ratios[i] < ratio { i += 1 }
+        let (b, r) = e.params[i]
+        for at in 0..e.rows.len() {
+            if e.rows[at] != r { continue }
+            for key in e.indexes[part][at].query_bands(s, b)? { out.push(key.clone()) }
+        }
+    }
+    out
+}
+
+pub fn MinHashLshEnsemble.contains<K: Eq + Hash>(e: MinHashLshEnsemble<K>, key: K) -> bool {
+    for part in e.indexes { if part[0].contains(key) { return true } }
+    false
+}
+
+pub fn MinHashLshEnsemble.is_empty<K: Eq + Hash>(e: MinHashLshEnsemble<K>) -> bool {
+    for part in e.indexes { if !part[0].is_empty() { return false } }
+    true
+}

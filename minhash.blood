@@ -1,0 +1,371 @@
+/// MinHash: a short signature of a set. The share of equal positions in two signatures estimates the
+/// Jaccard similarity of their sets.
+namespace datasketch
+
+/// The call or its input makes no sense; the text is the one the Python library gives.
+@derive(Eq, Show)
+pub struct Invalid { pub why: str }
+
+/// How hash values are permuted.
+@derive(Copy, Eq, Show)
+pub enum Scheme {
+    /// 32-bit arithmetic: the default, and the fastest.
+    Affine32
+    /// 64-bit arithmetic, for sets of billions of values.
+    Affine64
+    /// The scheme of datasketch 1.x, which reads signatures made by it.
+    Legacy
+}
+
+priv const MERSENNE: u64 = 2305843009213693951
+priv const MAX32: u64 = 4294967295
+
+pub fn Scheme.name(s: Scheme) -> str {
+    match s { .Affine32 => "affine32", .Affine64 => "affine64", .Legacy => "legacy" }
+}
+
+pub fn Scheme.from_name(name: str) -> Scheme fails { Invalid } {
+    match name {
+        "affine32" => .Affine32
+        "affine64" => .Affine64
+        "legacy" => .Legacy
+        _ => fail Invalid { why: "scheme must be one of affine32, affine64, legacy, got '$name'" }
+    }
+}
+
+/// The value of an empty set's signature.
+pub fn Scheme.max_hash(s: Scheme) -> u64 { if s is .Affine64 { std.u64.MAX } else { MAX32 } }
+
+/// The byte that names the scheme in stored signatures. Legacy ones have none.
+pub fn Scheme.code(s: Scheme) -> u8 { match s { .Affine32 => 1, .Affine64 => 2, .Legacy => 0 } }
+
+pub fn Scheme.from_code(code: u8) -> Scheme fails { Invalid } {
+    match code { 1 => .Affine32, 2 => .Affine64, _ => fail Invalid { why: "Unknown permutation scheme code: $code" } }
+}
+
+/// The first 4 bytes of SHA-1, little endian: the default hash of `affine32` and `legacy`.
+pub fn sha1_hash32(data: [u8]) -> u64 {
+    let d = std.crypto.sha1(data)
+    std.bytes.load_u32_le(d, 0).to_u64()
+}
+
+/// The first 8 bytes of SHA-1, little endian: the default hash of `affine64`.
+pub fn sha1_hash64(data: [u8]) -> u64 {
+    let d = std.crypto.sha1(data)
+    std.bytes.load_u64_le(d, 0)
+}
+
+/// The permutations of a seed. Signatures can only be compared when these are the same, so make them
+/// once and share them; the Python library keeps a reference in each MinHash instead.
+pub struct Permutations {
+    pub scheme: Scheme,
+    pub seed: u64,
+    pub num_perm: u64,
+    priv a32: Vec<u32> = [],
+    priv b32: Vec<u32> = [],
+    priv a64: Vec<u64> = [],
+    priv b64: Vec<u64> = [],
+}
+
+/// Draws `num_perm` permutations from `seed`.
+pub fn Permutations.new(num_perm: u64, seed: u64, scheme: Scheme) -> Permutations fails { Invalid } {
+    if num_perm < 1 { fail Invalid { why: "num_perm must be positive" } }
+    if num_perm > MAX32 + 1 { fail Invalid { why: "Cannot have more than ${MAX32 + 1} number of permutation functions" } }
+    let r = Rng.new(seed)?
+    let p = Permutations { scheme, seed, num_perm }
+    match scheme {
+        .Affine32 => {
+            for _ in 0..num_perm { p.a32.push(((r.next32() & 0x7fff_ffff) << 1) | 1) }
+            for _ in 0..num_perm { p.b32.push(r.next32()) }
+        }
+        .Affine64 => {
+            for _ in 0..num_perm { p.a64.push(((r.next64() & 0x7fff_ffff_ffff_ffff) << 1) | 1) }
+            for _ in 0..num_perm { p.b64.push(r.next64()) }
+        }
+        .Legacy => {
+            for _ in 0..num_perm {
+                p.a64.push(1 + r.below64(MERSENNE - 2))
+                p.b64.push(r.below64(MERSENNE - 1))
+            }
+        }
+    }
+    p
+}
+
+/// The default hash of the scheme.
+pub fn Permutations.hash(p: Permutations, data: [u8]) -> u64 {
+    if p.scheme is .Affine64 { sha1_hash64(data) } else { sha1_hash32(data) }
+}
+
+/// A signature. It holds the values only, like the Python library's LeanMinHash.
+@derive(Eq)
+pub struct MinHash {
+    pub scheme: Scheme,
+    pub seed: u64,
+    /// The values of `affine32`.
+    priv v32: Vec<u32> = [],
+    /// The values of the other schemes.
+    priv v64: Vec<u64> = [],
+}
+
+/// The signature of the empty set.
+pub fn MinHash.new(p: Permutations) -> MinHash {
+    let m = MinHash { scheme: p.scheme, seed: p.seed }
+    if p.scheme is .Affine32 { m.v32 = Vec.filled(p.num_perm, 0xffff_ffff) } else { m.v64 = Vec.filled(p.num_perm, p.scheme.max_hash()) }
+    m
+}
+
+/// A signature from stored values.
+pub fn MinHash.from_values(values: [u64], seed: u64, scheme: Scheme) -> MinHash fails { Invalid } {
+    if values.len() == 0 { fail Invalid { why: "hashvalues must not be empty" } }
+    let m = MinHash { scheme, seed }
+    for v in values {
+        if scheme is .Affine32 {
+            if v > MAX32 { fail Invalid { why: "hash values out of range for scheme 'affine32'" } }
+            m.v32.push(v.to_u32())
+        } else { m.v64.push(v) }
+    }
+    m
+}
+
+pub fn MinHash.len(m: MinHash) -> u64 { if m.scheme is .Affine32 { m.v32.len() } else { m.v64.len() } }
+
+/// One value of the signature.
+pub fn MinHash.at(m: MinHash, i: u64) -> u64 { if m.scheme is .Affine32 { m.v32[i].to_u64() } else { m.v64[i] } }
+
+/// The values.
+pub fn MinHash.digest(m: MinHash) -> Vec<u64> {
+    if !(m.scheme is .Affine32) { return m.v64.clone() }
+    let out: Vec<u64> = Vec.with_capacity(m.v32.len())
+    for v in m.v32 { out.push(v.to_u64()) }
+    out
+}
+
+/// Adds a value to the set. `p` must be the permutations the signature was made with.
+pub fn MinHash.update(mut m: MinHash, p: Permutations, value: [u8]) {
+    m.add(p, p.hash(value))
+}
+
+/// Adds a value by a hash of your own. `affine32` takes 32-bit hashes only.
+pub fn MinHash.update_hash(mut m: MinHash, p: Permutations, hash: u64) fails { Invalid } {
+    if p.scheme is .Affine32 && hash > MAX32 {
+        fail Invalid { why: "hashfunc returned a value out of range for scheme 'affine32'. Use a hash function matching the scheme width, or scheme='affine64' for 64-bit hash values." }
+    }
+    m.add(p, hash)
+}
+
+/// Adds a value whose hash is known to fit the scheme.
+fn MinHash.add(mut m: MinHash, p: Permutations, hash: u64) requires m.scheme == p.scheme && m.len() == p.num_perm {
+    let n = p.num_perm
+    match p.scheme {
+        .Affine32 => add32(p.a32, p.b32, mut m.v32.slice_mut(0, n), hash.to_u32())
+        .Affine64 => add64(p.a64, p.b64, mut m.v64.slice_mut(0, n), hash)
+        .Legacy => add_legacy(p.a64, p.b64, mut m.v64.slice_mut(0, n), hash)
+    }
+}
+
+@overflow(wrap)
+priv fn add32(a: [u32], b: [u32], mut v: [u32], hash: u32) {
+    // Murmur3's finalizer, so that structured input hashes do not survive the permutation.
+    let h = hash
+    h = (h ^ (h >> 16)) * 0x85eb_ca6b
+    h = (h ^ (h >> 13)) * 0xc2b2_ae35
+    h = h ^ (h >> 16)
+    let n = v.len()
+    let hs = std.simd.u32x8.splat(h)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x = std.simd.u32x8.load_slice(a, i) * hs + std.simd.u32x8.load_slice(b, i)
+        std.simd.u32x8.store_slice(std.simd.u32x8.min(x, std.simd.u32x8.load_slice(v, i)), mut v, i)
+        i += 8
+    }
+    while i < n {
+        let x = a[i] * h + b[i]
+        if x < v[i] { v[i] = x }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn add64(a: [u64], b: [u64], mut v: [u64], hash: u64) {
+    let h = hash
+    h = (h ^ (h >> 33)) * 0xff51_afd7_ed55_8ccd
+    h = (h ^ (h >> 33)) * 0xc4ce_b9fe_1a85_ec53
+    h = h ^ (h >> 33)
+    for i in 0..v.len() {
+        let x = a[i] * h + b[i]
+        if x < v[i] { v[i] = x }
+    }
+}
+
+/// The product is cut to 64 bits before the remainder, as in the Python library.
+@overflow(wrap)
+priv fn add_legacy(a: [u64], b: [u64], mut v: [u64], h: u64) {
+    for i in 0..v.len() {
+        let x = a[i] * h + b[i]
+        x = (x & MERSENNE) + (x >> 61)
+        if x >= MERSENNE { x -= MERSENNE }
+        x = x & MAX32
+        if x < v[i] { v[i] = x }
+    }
+}
+
+/// Refuses signatures that cannot be compared. `verb` and `what` word the message.
+priv fn same_family(a: MinHash, b: MinHash, verb: str) fails { Invalid } {
+    if a.scheme != b.scheme { fail Invalid { why: "Cannot $verb MinHash with different permutation schemes" } }
+    if a.seed != b.seed { fail Invalid { why: "Cannot $verb MinHash with different seeds" } }
+    if a.len() != b.len() { fail Invalid { why: "Cannot $verb MinHash with different numbers of permutation functions" } }
+}
+
+/// The estimated Jaccard similarity.
+pub fn MinHash.jaccard(m: MinHash, other: MinHash) -> f64 fails { Invalid } {
+    same_family(m, other, "compute Jaccard given")?
+    let same = if m.scheme is .Affine32 { count_same32(m.v32, other.v32) } else { count_same64(m.v64, other.v64) }
+    same.to_f64() / m.len().to_f64()
+}
+
+priv fn count_same32(a: [u32], b: [u32]) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.len() { if a[i] == b[i] { n += 1 } }
+    n
+}
+
+priv fn count_same64(a: [u64], b: [u64]) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.len() { if a[i] == b[i] { n += 1 } }
+    n
+}
+
+/// The estimated number of distinct values.
+pub fn MinHash.count(m: MinHash) -> f64 {
+    let most = m.scheme.max_hash().to_f64()
+    let parts: Vec<f64> = Vec.with_capacity(m.len())
+    for i in 0..m.len() { parts.push(m.at(i).to_f64() / most) }
+    m.len().to_f64() / sum(parts) - 1.0
+}
+
+/// Makes this the signature of the union of both sets.
+pub fn MinHash.merge(mut m: MinHash, other: MinHash) fails { Invalid } {
+    same_family(m, other, "merge")?
+    m.lower(other)
+}
+
+priv fn MinHash.lower(mut m: MinHash, other: MinHash) {
+    for i in 0..m.v32.len() { if other.v32[i] < m.v32[i] { m.v32[i] = other.v32[i] } }
+    for i in 0..m.v64.len() { if other.v64[i] < m.v64[i] { m.v64[i] = other.v64[i] } }
+}
+
+/// The signature of the union of two or more sets.
+pub fn MinHash.union(all: [MinHash]) -> MinHash fails { Invalid } {
+    if all.len() < 2 { fail Invalid { why: "Cannot union less than 2 MinHash" } }
+    let out = all[0].clone()
+    for m in all {
+        if m.seed != out.seed || m.len() != out.len() || m.scheme != out.scheme {
+            fail Invalid { why: "The unioning MinHash must have the same seed, number of permutation functions and scheme" }
+        }
+        out.lower(m)
+    }
+    out
+}
+
+/// Whether nothing was added.
+pub fn MinHash.is_empty(m: MinHash) -> bool {
+    let most = m.scheme.max_hash()
+    for i in 0..m.len() { if m.at(i) != most { return false } }
+    true
+}
+
+/// Back to the empty set.
+pub fn MinHash.clear(mut m: MinHash) {
+    let most = m.scheme.max_hash()
+    for i in 0..m.v32.len() { m.v32[i] = 0xffff_ffff }
+    for i in 0..m.v64.len() { m.v64[i] = most }
+}
+
+/// A signature for each set of values.
+pub fn MinHash.bulk(p: Permutations, sets: [Vec<Vec<u8>>]) -> Vec<MinHash> {
+    let out: Vec<MinHash> = Vec.with_capacity(sets.len())
+    for set in sets {
+        let m = MinHash.new(p)
+        for value in set { m.update(p, value) }
+        out.push(m)
+    }
+    out
+}
+
+/// How stored signatures are laid out: Python's `struct` byte orders.
+@derive(Copy, Eq)
+pub enum ByteOrder {
+    /// `@`: little endian, with the padding of a C struct.
+    Native
+    /// `<`: little endian, no padding.
+    Little
+    /// `>` or `!`: big endian, no padding.
+    Big
+}
+
+/// Where the values start.
+priv fn header_len(scheme: Scheme, order: ByteOrder) -> u64 {
+    if scheme is .Legacy { 12 } else if order is .Native { 16 } else { 13 }
+}
+
+priv fn value_len(scheme: Scheme) -> u64 { if scheme is .Affine64 { 8 } else { 4 } }
+
+/// The size of the stored form.
+pub fn MinHash.bytesize(m: MinHash, order: ByteOrder) -> u64 {
+    header_len(m.scheme, order) + m.len() * value_len(m.scheme)
+}
+
+priv fn put(mut out: Vec<u8>, v: u64, size: u64, order: ByteOrder) {
+    for i in 0..size {
+        let at = if order is .Big { size - 1 - i } else { i }
+        out.push(((v >> (at * 8)) & 0xff).to_u8())
+    }
+}
+
+/// The stored form of LeanMinHash.
+pub fn MinHash.serialize(m: MinHash, order: ByteOrder) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(m.bytesize(order))
+    put(mut out, m.seed, 8, order)
+    let n = m.len()
+    if m.scheme is .Legacy { put(mut out, n, 4, order) } else {
+        // A negative length says that a scheme byte follows.
+        put(mut out, 0x1_0000_0000 - n, 4, order)
+        out.push(m.scheme.code())
+        while out.len() < header_len(m.scheme, order) { out.push(0) }
+    }
+    for i in 0..n { put(mut out, m.at(i), value_len(m.scheme), order) }
+    out
+}
+
+priv fn take(d: [u8], mut at: u64, size: u64, order: ByteOrder) -> u64 fails { Invalid } {
+    if at + size > d.len() { fail Invalid { why: "the buffer is too short: ${d.len()} bytes" } }
+    let v: u64 = 0
+    for i in 0..size {
+        let k = if order is .Big { i } else { size - 1 - i }
+        v = (v << 8) | d[at + k].to_u64()
+    }
+    at += size
+    v
+}
+
+/// Reads the stored form.
+pub fn MinHash.deserialize(data: [u8], order: ByteOrder) -> MinHash fails { Invalid } {
+    let at: u64 = 0
+    let seed = take(data, mut at, 8, order)?
+    let n = take(data, mut at, 4, order)?
+    let scheme: Scheme = .Legacy
+    if n >= 0x8000_0000 {
+        n = 0x1_0000_0000 - n
+        scheme = Scheme.from_code(take(data, mut at, 1, order)?.to_u8())?
+        at = header_len(scheme, order)
+    }
+    let size = value_len(scheme)
+    if data.len() < at + n * size { fail Invalid { why: "the buffer is too short: ${data.len()} bytes" } }
+    let m = MinHash { scheme, seed }
+    for _ in 0..n {
+        let v = take(data, mut at, size, order)?
+        if scheme is .Affine32 { m.v32.push(v.to_u32()) } else { m.v64.push(v) }
+    }
+    m
+}

@@ -1,0 +1,118 @@
+/// Sums and integrals, computed the way NumPy and SciPy do so that results agree.
+namespace datasketch
+
+/// NumPy's pairwise sum.
+pub fn sum(xs: [f64]) -> f64 {
+    let n = xs.len()
+    if n < 8 {
+        let t: f64 = 0.0
+        for x in xs { t += x }
+        return t
+    }
+    if n > 128 {
+        let half = n / 2
+        half -= half % 8
+        return sum(xs[0..half]) + sum(xs[half..n])
+    }
+    let r: [f64; 8] = [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7]]
+    let i: u64 = 8
+    while i + 8 <= n {
+        for k in 0..8 { r[k] = r[k] + xs[i + k] }
+        i += 8
+    }
+    let t = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+    while i < n {
+        t += xs[i]
+        i += 1
+    }
+    t
+}
+
+/// `x` to a whole power.
+pub fn powi(x: f64, n: u64) -> f64 {
+    let out: f64 = 1.0
+    let base = x
+    let left = n
+    while left > 0 {
+        if left & 1 == 1 { out *= base }
+        base *= base
+        left = left >> 1
+    }
+    out
+}
+
+// The 21-point Gauss-Kronrod rule of QUADPACK's qk21.
+priv const GK_X: [f64; 11] = [
+    0.995657163025808080735527280689003, 0.973906528517171720077964012084452,
+    0.930157491355708226001207180059508, 0.865063366688984510732096688423493,
+    0.780817726586416897063717578345042, 0.679409568299024406234327365114874,
+    0.562757134668604683339000099272694, 0.433395394129247190799265943165784,
+    0.294392862701460198131126603103866, 0.14887433898163121088482600112972, 0.0,
+]
+priv const GK_K: [f64; 11] = [
+    0.011694638867371874278064396062192, 0.03255816230796472747881897245939,
+    0.05475589657435199603138130024458, 0.07503967481091995276704314091619,
+    0.093125454583697605535065465083366, 0.109387158802297641899210590325805,
+    0.123491976262065851077958109585166, 0.134709217311473325928054001771707,
+    0.142775938577060080797094273138717, 0.147739104901338491374841515972068,
+    0.149445554002916905664936468389821,
+]
+priv const GK_G: [f64; 5] = [
+    0.066671344308688137593568809893332, 0.149451349150580593145871339657770,
+    0.219086362515982043995534934228163, 0.269266719309996355091226921569469,
+    0.295524224714752870173815619188769,
+]
+
+@derive(Copy)
+priv struct Piece { a: f64, b: f64, area: f64, err: f64 }
+
+priv fn gk21(a: f64, b: f64, f: f64 -> f64) -> Piece {
+    let mid = 0.5 * (a + b)
+    let half = 0.5 * (b - a)
+    let fc = f(mid)
+    let kron = GK_K[10] * fc
+    let gauss: f64 = 0.0
+    let lo: [f64; 10] = [0.0; 10]
+    let hi: [f64; 10] = [0.0; 10]
+    for i in 0..10 {
+        let dx = half * GK_X[i]
+        lo[i] = f(mid - dx)
+        hi[i] = f(mid + dx)
+        kron += GK_K[i] * (lo[i] + hi[i])
+        if i % 2 == 1 { gauss += GK_G[i / 2] * (lo[i] + hi[i]) }
+    }
+    let mean = kron * 0.5
+    let spread = GK_K[10] * (fc - mean).abs()
+    for i in 0..10 { spread += GK_K[i] * ((lo[i] - mean).abs() + (hi[i] - mean).abs()) }
+    spread *= half.abs()
+    let err = ((kron - gauss) * half).abs()
+    if spread != 0.0 && err != 0.0 {
+        let q = 200.0 * err / spread
+        err = spread * std.f64.min(1.0, q * q.sqrt())
+    }
+    Piece { a, b, area: kron * half, err }
+}
+
+/// The integral of `f` from `a` to `b`, to about 1.5e-8 like `scipy.integrate.quad`: Gauss-Kronrod, halving
+/// the worst part until the error is small enough.
+pub fn integrate(a: f64, b: f64, f: f64 -> f64) -> f64 {
+    let parts: Vec<Piece> = [gk21(a, b, f)]
+    while parts.len() < 50 {
+        let area: f64 = 0.0
+        let err: f64 = 0.0
+        let worst: u64 = 0
+        for i in 0..parts.len() {
+            area += parts[i].area
+            err += parts[i].err
+            if parts[i].err > parts[worst].err { worst = i }
+        }
+        if err <= std.f64.max(1.49e-8, 1.49e-8 * area.abs()) { return area }
+        let p = parts[worst]
+        let mid = 0.5 * (p.a + p.b)
+        parts[worst] = gk21(p.a, mid, f)
+        parts.push(gk21(mid, p.b, f))
+    }
+    let area: f64 = 0.0
+    for p in parts { area += p.area }
+    area
+}

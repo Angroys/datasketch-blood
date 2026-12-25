@@ -1,0 +1,94 @@
+/// Cuts text into the pieces that are compared, and reads input in pieces.
+namespace datasketch
+
+/// What a text is a set of.
+@derive(Copy)
+pub struct Shingling {
+    /// Characters instead of words.
+    pub chars: bool = false
+    /// How many in a row make a piece.
+    pub n: u64 = 1
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// Calls `each` with every piece: `n` words in a row joined by single spaces, or `n` characters. A text that is
+/// shorter is one piece. Returns whether there was any.
+pub fn shingles(text: [u8], o: Shingling, mut join: std.bytes.Bytes, each: [u8] -> ()) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    if !o.chars && o.n == 1 {
+        let any = false
+        while i < n {
+            while i < n && is_space(text[i]) { i += 1 }
+            let from = i
+            while i < n && !is_space(text[i]) { i += 1 }
+            if i > from { each(text[from..i]); any = true }
+        }
+        return any
+    }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    if o.chars {
+        while i < n {
+            let from = i
+            i += 1
+            while i < n && text[i] & 0xc0 == 0x80 { i += 1 }
+            starts.push(from)
+            ends.push(i)
+        }
+    } else {
+        while i < n {
+            while i < n && is_space(text[i]) { i += 1 }
+            let from = i
+            while i < n && !is_space(text[i]) { i += 1 }
+            if i > from { starts.push(from); ends.push(i) }
+        }
+    }
+    if starts.len() == 0 { return false }
+    let size = std.num.min(o.n, starts.len())
+    for at in 0..starts.len() - size + 1 {
+        if o.chars { each(text[starts[at]..ends[at + size - 1]]); continue }
+        join.clear()
+        for k in at..at + size {
+            if k > at { join.push_byte(' ') }
+            join.push_bytes(text[starts[k]..ends[k]])
+        }
+        each(join.view_of())
+    }
+    true
+}
+
+priv const PIECE: u64 = 262144
+
+/// Reads the next piece. A failed read does not name the file by itself.
+priv fn more(fd: std.os.Fd, mut held: std.bytes.Bytes, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.read_some_max(fd, mut held, PIECE)? > 0 } catch { e => fail std.sys.IoError { kind: e.kind, path: path.clone() } }
+}
+
+/// Calls `each` with every line of a file, or of standard input for `-`, without its line end.
+pub fn each_line(path: str, each: [u8] -> () fails E) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let fd = std.sys.Fs.open(if path == "-" { "/dev/stdin" } else { path }, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let held = std.bytes.Bytes.new()
+    let rest = std.bytes.Bytes.new()
+    // How much of `held` is known to have no line end.
+    let clean: u64 = 0
+    while more(fd, mut held, path)? {
+        let d = held.view_of()
+        let from: u64 = 0
+        let nl = std.bytes.find_byte(d, clean, d.len(), '\n')
+        while nl < d.len() {
+            each(d[from..nl])?
+            from = nl + 1
+            nl = std.bytes.find_byte(d, from, d.len(), '\n')
+        }
+        if from > 0 {
+            rest.clear()
+            rest.push_bytes(d[from..])
+            std.mem.swap(mut held, mut rest)
+        }
+        clean = held.len()
+    }
+    if held.len() > 0 { each(held.view_of())? }
+}

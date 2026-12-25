@@ -1,0 +1,224 @@
+/// The indexes. The expected values come from datasketch 2.1 (commit 9c34f2a); many cases follow its own tests.
+namespace datasketch
+
+fn small() -> LshOptions { LshOptions { threshold: 0.5, num_perm: 16 } }
+
+test "bands and rows are the original's" {
+    assert LshOptions { threshold: 0.9 }.resolve()? == (5, 25)
+    assert LshOptions { threshold: 0.8 }.resolve()?.0 < LshOptions { threshold: 0.8, weights: (0.2, 0.8) }.resolve()?.0
+    assert LshOptions { params: .Some((16, 8)) }.resolve()? == (16, 8)
+    assert why(try LshOptions { params: .Some((16, 9)) }.resolve()) == "The product of b and r in params is 16 * 9 = 144 -- it must be less than num_perm 128. Did you forget to specify num_perm?"
+    assert (try LshOptions { params: .Some((2, 0)) }.resolve()).is_err()
+    assert (try LshOptions { threshold: 1.1 }.resolve()).is_err()
+    assert (try LshOptions { num_perm: 1 }.resolve()).is_err()
+    assert (try LshOptions { weights: (0.5, 0.6) }.resolve()).is_err()
+}
+
+test "insert, query and remove" {
+    let p = Permutations.new(16, 1, .Affine32)?
+    let t: MinHashLsh<str> = MinHashLsh.new(small())?
+    let a = set_of(p, ["a"])
+    let b = set_of(p, ["b"])
+    assert t.is_empty()
+    assert t.query(a)?.len() == 0
+    t.insert("a", a)?
+    t.insert("b", b)?
+    assert t.count() == 2 && t.contains("a") && !t.contains("c")
+    assert t.query(a)? == ["a"]
+    assert t.query(b)? == ["b"]
+    assert why(try t.insert("a", b)) == "The given key already exists"
+    assert why(try t.insert("c", MinHash.new(Permutations.new(18, 1, .Affine32)?))) == "Expecting minhash with length 16, got 18"
+    assert why(try t.query(MinHash.new(Permutations.new(16, 1, .Legacy)?))) == "MinHash scheme 'legacy' does not match scheme 'affine32' of the MinHash previously given to this index"
+    t.remove("a")?
+    assert t.query(a)?.len() == 0 && t.count() == 1
+    assert why(try t.remove("a")) == "The given key does not exist"
+    t.clear()
+    assert t.is_empty() && t.query(b)?.len() == 0
+    t.insert("x", MinHash.new(Permutations.new(16, 1, .Legacy)?))?
+}
+
+test "many inserts and removes match a plain search" {
+    let p = Permutations.new(16, 1, .Affine32)?
+    let t: MinHashLsh<u64> = MinHashLsh.new(LshOptions { num_perm: 16, params: .Some((8, 2)) })?
+    let kept: Vec<Option<MinHash>> = []
+    let r = Rng.new(9)?
+    for i in 0..3000 {
+        let m = numbers_from(p, r.next32().to_u64() % 60, 64)
+        t.insert(i, m)?
+        kept.push(.Some(m))
+        if i % 3 == 2 {
+            let gone = r.next32().to_u64() % (i + 1)
+            if kept[gone].is_some() {
+                t.remove(gone)?
+                kept[gone] = .None
+            }
+        }
+    }
+    for at in 0..60 {
+        let q = numbers_from(p, at, 64)
+        let want: Vec<u64> = []
+        for i in 0..kept.len() {
+            if kept[i] is .Some(m) {
+                let hit = false
+                for band in 0..8 { if m.at(band * 2) == q.at(band * 2) && m.at(band * 2 + 1) == q.at(band * 2 + 1) { hit = true } }
+                if hit { want.push(i) }
+            }
+        }
+        let got = t.query(q)?
+        got.sort_unstable()
+        assert got == want
+    }
+}
+
+test "a key added twice without a check" {
+    let p = Permutations.new(16, 1, .Affine32)?
+    let t: MinHashLsh<str> = MinHashLsh.new(small())?
+    t.insert("a", set_of(p, ["a"]))?
+    t.insert_unchecked("a", set_of(p, ["b"]))?
+    t.insert_unchecked("a", set_of(p, ["a"]))?
+    assert t.query(set_of(p, ["a"]))? == ["a"]
+    assert t.query(set_of(p, ["b"]))? == ["a"]
+    assert t.count() == 1
+}
+
+test "query buffers keep what all queries found" {
+    let p = Permutations.new(32, 1, .Affine32)?
+    let t: MinHashLsh<u64> = MinHashLsh.new(LshOptions { threshold: 0.5, num_perm: 32 })?
+    let docs = [set_of(p, ["a", "b", "c"]), set_of(p, ["a", "b", "d"]), set_of(p, ["x", "y", "z"])]
+    for i in 0..3 { t.insert(i, docs[i])? }
+    t.add_to_query_buffer(docs[0])?
+    assert t.collect_query_buffer() == t.query(docs[0])?
+    t.add_to_query_buffer(docs[0])?
+    t.add_to_query_buffer(docs[2])?
+    assert t.collect_query_buffer().len() == 0
+    assert t.collect_query_buffer().len() == 0
+}
+
+test "merging indexes" {
+    let p = Permutations.new(16, 1, .Affine32)?
+    let a: MinHashLsh<str> = MinHashLsh.new(small())?
+    let b: MinHashLsh<str> = MinHashLsh.new(small())?
+    a.insert("a", set_of(p, ["a"]))?
+    b.insert("b", set_of(p, ["b"]))?
+    a.merge(b, true)?
+    assert a.count() == 2 && a.query(set_of(p, ["b"]))? == ["b"]
+    assert why(try a.merge(b, true)) == "The keys are overlapping, duplicate key exists."
+    a.merge(b, false)?
+    assert a.count() == 2
+    let c: MinHashLsh<str> = MinHashLsh.new(LshOptions { num_perm: 16, params: .Some((2, 8)) })?
+    assert why(try a.merge(c, false)) == "Cannot merge MinHashLSH with different initialization parameters."
+}
+
+test "bucket counts" {
+    let p = Permutations.new(16, 1, .Affine32)?
+    let t: MinHashLsh<str> = MinHashLsh.new(small())?
+    t.insert("a", set_of(p, ["a"]))?
+    t.insert("b", set_of(p, ["b"]))?
+    t.insert("c", set_of(p, ["b"]))?
+    let all = t.get_counts()
+    assert all.len() == t.b
+    for band in all {
+        let n: u64 = 0
+        for x in band { n += x.1; assert x.0.len() == t.r * 4 }
+        assert n == 3 && band.len() == 2
+    }
+    for band in t.get_subset_counts(["b", "c", "zz"]) { assert band.len() == 1 && band[0].1 == 2 }
+}
+
+test "weighted signatures can be indexed" {
+    let g = WeightedMinHashGenerator.new(3, 16, 1)?
+    let t: MinHashLsh<str> = MinHashLsh.new(small())?
+    t.insert("a", g.minhash([1.0, 2.0, 3.0])?)?
+    t.insert("b", g.minhash([9.0, 0.0, 0.1])?)?
+    assert t.query(g.minhash([1.0, 2.0, 3.0])?)? == ["a"]
+    let f: MinHashLshForest<str> = MinHashLshForest.new(16, 4)?
+    f.add("a", g.minhash([1.0, 2.0, 3.0])?)?
+    f.add("b", g.minhash([9.0, 0.0, 0.1])?)?
+    f.index()
+    assert f.query_ranked(g.minhash([9.0, 0.0, 0.1])?, 1, 2)?[0] == ("b", 1.0)
+}
+
+test "ranked forest queries are the original's" {
+    let schemes: Vec<Scheme> = [.Affine32, .Affine64, .Legacy]
+    for s in schemes {
+        let f: MinHashLshForest<str> = MinHashLshForest.new(7, 2)?
+        let q = MinHash.from_values([1, 2, 3, 4, 5, 6, 7], 1, s)?
+        f.add("first", MinHash.from_values([1, 2, 3, 8, 8, 8, 7], 1, s)?)?
+        f.add("second", MinHash.from_values([1, 2, 8, 4, 5, 6, 8], 1, s)?)?
+        assert f.is_empty()
+        assert f.query_ranked(q, 1, 2)?.len() == 0
+        f.index()
+        assert !f.is_empty()
+        assert f.query_ranked(q, 1, 1)? == [("first", 0.5)]
+        assert f.query_ranked(q, 1, 2)? == [("second", 5.0 / 6.0)]
+        assert f.query_ranked(q, 4, 4)? == [("second", 5.0 / 6.0), ("first", 0.5)]
+        assert (try f.query_ranked(q, 0, 0)).is_err()
+        assert (try f.query_ranked(q, 2, 1)).is_err()
+        assert f.get_minhash_hashvalues("first")? == [1, 2, 3, 8, 8, 8]
+        assert (try f.get_minhash_hashvalues("none")).is_err()
+    }
+}
+
+test "keys added after index wait for the next one" {
+    let p = Permutations.new(16, 1, .Affine32)?
+    let m = set_of(p, ["apple"])
+    let f: MinHashLshForest<str> = MinHashLshForest.new(16, 2)?
+    f.add("first", m)?
+    f.index()
+    f.add("later", m)?
+    assert f.query(m, 10)? == ["first"]
+    f.index()
+    assert f.query(m, 10)? == ["first", "later"]
+    assert why(try f.add("first", m)) == "The given key has already been added"
+    assert (try MinHashLshForest.new<str>(4, 5)).is_err()
+}
+
+test "partitions are the original's" {
+    let sizes = [1u64, 2, 3, 5, 8, 13, 21, 34, 55]
+    let counts = [90u64, 40, 25, 12, 30, 6, 4, 9, 2]
+    assert optimal_partitions(sizes, counts, 4) == [(1, 1), (2, 3), (5, 8), (13, 55)]
+    assert optimal_partitions(sizes, counts, 1) == [(1, 55)]
+    assert optimal_partitions([3, 4], [1, 1], 16) == [(3, 3), (4, 4)]
+}
+
+test "ensemble finds sets that contain the query" {
+    let p = Permutations.new(128, 1, .Affine32)?
+    let e: MinHashLshEnsemble<str> = MinHashLshEnsemble.new(EnsembleOptions { threshold: 0.8, num_part: 4 })?
+    let entries: Vec<(str, MinHash, u64)> = [("large", numbers_from(p, 0, 400), 400), ("same", numbers_from(p, 0, 100), 100), ("other", numbers_from(p, 1000, 1100), 100)]
+    assert e.is_empty()
+    e.index(entries)?
+    assert !e.is_empty() && e.contains("large") && !e.contains("none")
+    assert e.query(numbers_from(p, 0, 100), 100)? == ["same"]
+    let wide: MinHashLshEnsemble<str> = MinHashLshEnsemble.new(EnsembleOptions { threshold: 0.5, num_part: 4 })?
+    wide.index(entries)?
+    let got = wide.query(numbers_from(p, 0, 100), 100)?
+    assert got.len() == 2 && got.contains("large") && got.contains("same")
+    assert why(try e.index(entries)) == "Cannot call index again on a non-empty index"
+    assert why(try e.query(entries[0].1, 0)) == "Query size must be positive"
+    let f: MinHashLshEnsemble<str> = MinHashLshEnsemble.new(EnsembleOptions {})?
+    assert why(try f.index([entries[0].clone(), entries[0].clone()])) == "The given key already exists"
+    assert why(try f.index([])) == "entries is empty"
+    assert (try MinHashLshEnsemble.new<str>(EnsembleOptions { m: 1 })).is_err()
+}
+
+test "Bloom index" {
+    let p = Permutations.new(16, 1, .Affine32)?
+    let t = MinHashLshBloom.new(BloomOptions { threshold: 0.5, num_perm: 16, n: 1000, fp: 0.001 })?
+    let false_hits: u64 = 0
+    for i in 0..1000 {
+        let m = set_of(p, ["value $i"])
+        if t.query(m)? { false_hits += 1 }
+        t.insert(m)?
+        assert t.query(m)?
+    }
+    // At most b * 0.1 % each, and usually far less.
+    assert false_hits <= t.b * 2
+    let d = t.serialize()
+    let u = MinHashLshBloom.deserialize(d)?
+    for i in 0..1000 { assert u.query(set_of(p, ["value $i"]))? }
+    assert (try MinHashLshBloom.deserialize(d[0..d.len() - 8])).is_err()
+    assert (try MinHashLshBloom.deserialize(d[0..20])).is_err()
+    assert (try u.query(MinHash.new(Permutations.new(16, 1, .Legacy)?))).is_err()
+    assert (try MinHashLshBloom.new(BloomOptions { n: 10 })).is_err()
+    assert (try MinHashLshBloom.new(BloomOptions { fp: 0.1 })).is_err()
+}

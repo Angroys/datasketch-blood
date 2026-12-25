@@ -1,0 +1,116 @@
+/// The random numbers of `numpy.random.RandomState`, bit for bit, so that a seed gives the same
+/// permutations and samples as in the Python library: MT19937 with NumPy's legacy distributions.
+namespace datasketch
+
+priv const MT_LEN: u64 = 624
+priv const MT_STEP: u64 = 397
+
+/// A seeded generator.
+pub struct Rng {
+    priv state: Vec<u32>,
+    priv at: u64,
+    /// The spare value of the polar method.
+    priv spare: Option<f64>,
+}
+
+/// Starts a generator. NumPy takes seeds of 32 bits only.
+@overflow(wrap)
+pub fn Rng.new(seed: u64) -> Rng fails { Invalid } {
+    if seed > 0xffff_ffff { fail Invalid { why: "Seed must be between 0 and 2**32 - 1" } }
+    let state: Vec<u32> = Vec.with_capacity(MT_LEN)
+    let x: u32 = seed.to_u32()
+    for i in 0..MT_LEN {
+        state.push(x)
+        x = 1812433253 * (x ^ (x >> 30)) + i.to_u32() + 1
+    }
+    Rng { state, at: MT_LEN, spare: .None }
+}
+
+@overflow(wrap)
+priv fn Rng.refill(mut r: Rng) {
+    let s = r.state.slice_mut(0, MT_LEN)
+    for i in 0..MT_LEN {
+        let y = (s[i] & 0x8000_0000) | (s[(i + 1) % MT_LEN] & 0x7fff_ffff)
+        let twist: u32 = if y & 1 == 1 { 0x9908_b0df } else { 0 }
+        s[i] = s[(i + MT_STEP) % MT_LEN] ^ (y >> 1) ^ twist
+    }
+    r.at = 0
+}
+
+/// 32 random bits.
+@overflow(wrap)
+pub fn Rng.next32(mut r: Rng) -> u32 {
+    if r.at == MT_LEN { r.refill() }
+    let y = r.state[r.at]
+    r.at += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c_5680)
+    y = y ^ ((y << 15) & 0xefc6_0000)
+    y ^ (y >> 18)
+}
+
+/// 64 random bits: the high half is drawn first.
+pub fn Rng.next64(mut r: Rng) -> u64 {
+    let hi = r.next32().to_u64()
+    let lo = r.next32().to_u64()
+    (hi << 32) | lo
+}
+
+/// A 64-bit value in `0..=most`, by masking and rejection. `most` is above 32 bits.
+pub fn Rng.below64(mut r: Rng, most: u64) -> u64 {
+    let mask = most
+    mask = mask | (mask >> 1)
+    mask = mask | (mask >> 2)
+    mask = mask | (mask >> 4)
+    mask = mask | (mask >> 8)
+    mask = mask | (mask >> 16)
+    mask = mask | (mask >> 32)
+    let v = r.next64() & mask
+    while v > most { v = r.next64() & mask }
+    v
+}
+
+/// `random_sample`: 53 random bits in `[0, 1)`.
+pub fn Rng.unit(mut r: Rng) -> f64 {
+    let a = (r.next32() >> 5).to_f64()
+    let b = (r.next32() >> 6).to_f64()
+    (a * 67108864.0 + b) / 9007199254740992.0
+}
+
+/// `legacy_gauss`: the polar method, which makes two values at a time.
+pub fn Rng.gauss(mut r: Rng) -> f64 {
+    if r.spare is .Some(g) {
+        r.spare = .None
+        return g
+    }
+    let x1: f64 = 0.0
+    let x2: f64 = 0.0
+    let r2: f64 = 0.0
+    while r2 >= 1.0 || r2 == 0.0 {
+        x1 = 2.0 * r.unit() - 1.0
+        x2 = 2.0 * r.unit() - 1.0
+        r2 = x1 * x1 + x2 * x2
+    }
+    let f = (-2.0 * r2.ln() / r2).sqrt()
+    r.spare = .Some(f * x1)
+    f * x2
+}
+
+/// `gamma(2, 1)`: Marsaglia and Tsang's method.
+pub fn Rng.gamma2(mut r: Rng) -> f64 {
+    let b: f64 = 2.0 - 1.0 / 3.0
+    let c: f64 = 1.0 / (9.0 * b).sqrt()
+    while true {
+        let x: f64 = r.gauss()
+        let v: f64 = 1.0 + c * x
+        while v <= 0.0 {
+            x = r.gauss()
+            v = 1.0 + c * x
+        }
+        v = v * v * v
+        let u = r.unit()
+        if u < 1.0 - 0.0331 * (x * x) * (x * x) { return b * v }
+        if u.ln() < 0.5 * x * x + b * (1.0 - v + v.ln()) { return b * v }
+    }
+    0.0
+}

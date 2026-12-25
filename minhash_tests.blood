@@ -1,0 +1,168 @@
+/// MinHash, its stored forms and b-bit MinHash. The expected values come from datasketch 2.1 (commit 9c34f2a);
+/// many cases follow its own tests.
+namespace datasketch
+
+fn set_of(p: Permutations, values: [str]) -> MinHash {
+    let m = MinHash.new(p)
+    for v in values { m.update(p, v) }
+    m
+}
+
+fn numbers_from(p: Permutations, from: u64, to: u64) -> MinHash {
+    let m = MinHash.new(p)
+    for i in from..to { m.update(p, "$i") }
+    m
+}
+
+fn hex(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits: [u8] = "0123456789abcdef"
+    for c in d {
+        out.push_byte(digits[(c >> 4).to_u64()])
+        out.push_byte(digits[(c & 15).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+fn why<T>(move r: Result<T, Invalid>) -> str { match move r { .Ok(_) => "", .Err(e) => e.why } }
+
+test "the signature of one value is the original's" {
+    let p = Permutations.new(16, 1, .Affine32)?
+    assert set_of(p, ["hello"]).digest() == [2329402594, 3662684517, 624855846, 668767464, 2637471850, 3636276321, 2540215006, 1668290608, 3998942071, 900694928, 467992830, 4247407704, 1775652881, 2557644858, 430385358, 2790302264]
+}
+
+test "affine64 and legacy signatures are the original's" {
+    let m = set_of(Permutations.new(9, 7, .Affine64)?, ["hello", "x"])
+    assert m.digest() == [3258712110311869836, 1927071573761615726, 7370733229368650753, 15978234457639026740, 8506575364583789339, 2689277978613527856, 4633086455050863776, 245028340822987885, 6169908051965143940]
+    assert m.count() == 2.2694994850007104
+    let l = set_of(Permutations.new(9, 7, .Legacy)?, ["hello", "x"])
+    assert l.digest() == [3135101132, 1573571712, 254967416, 198991141, 376711685, 2219645001, 182012901, 746751030, 1699654139]
+    assert l.count() == 2.7213049216286658
+}
+
+test "stored signatures have the original's bytes" {
+    let want: Vec<(Scheme, str, str, str)> = [
+        (.Affine32, "0500000000000000fdffffff010000004a0605d3a594786d0ba82fda", "0500000000000000fdffffff014a0605d3a594786d0ba82fda", "0000000000000005fffffffd01d305064a6d7894a5da2fa80b"),
+        (.Affine64, "0500000000000000fdffffff020000005271b4484f6196d4936dfc5687314556d708c2968cda07b3", "0500000000000000fdffffff025271b4484f6196d4936dfc5687314556d708c2968cda07b3", "0000000000000005fffffffd02d496614f48b471525645318756fc6d93b307da8c96c208d7"),
+        (.Legacy, "05000000000000000300000065aec7bfd89108cbebcd45b1", "05000000000000000300000065aec7bfd89108cbebcd45b1", "000000000000000500000003bfc7ae65cb0891d8b145cdeb"),
+    ]
+    let orders: Vec<ByteOrder> = [.Native, .Little, .Big]
+    for w in want {
+        let m = set_of(Permutations.new(3, 5, w.0)?, ["abc"])
+        for order in orders {
+            let d = m.serialize(order)
+            assert hex(d) == match order { .Native => w.1, .Little => w.2, .Big => w.3 }
+            assert d.len() == m.bytesize(order)
+            assert MinHash.deserialize(d, order)? == m
+        }
+    }
+}
+
+test "damaged stored signatures are refused" {
+    let d = set_of(Permutations.new(3, 5, .Affine32)?, ["abc"]).serialize(.Native)
+    for n in 0..d.len() { assert (try MinHash.deserialize(d[0..n], .Native)).is_err() }
+    d[12] = 9
+    assert why(try MinHash.deserialize(d, .Native)) == "Unknown permutation scheme code: 9"
+}
+
+test "similarity, union and count" {
+    let p = Permutations.new(128, 1, .Affine32)?
+    let a = numbers_from(p, 0, 100)
+    let b = numbers_from(p, 50, 150)
+    assert a.jaccard(b)? == 0.3046875
+    assert a.count() == 99.15819273320776
+    assert a.jaccard(a)? == 1.0
+    let u = MinHash.union([a.clone(), b.clone()])?
+    assert u == numbers_from(p, 0, 150)
+    a.merge(b)?
+    assert a == u
+}
+
+test "estimates are close to the exact similarity" {
+    // The error of an estimate has a standard deviation of sqrt(j * (1 - j) / n).
+    let n: u64 = 1024
+    let schemes: Vec<Scheme> = [.Affine32, .Affine64, .Legacy]
+    for scheme in schemes {
+        let p = Permutations.new(n, 3, scheme)?
+        let a = numbers_from(p, 0, 1000)
+        for shift in [0u64, 100, 300, 600, 900, 1000] {
+            let exact = (1000 - shift).to_f64() / (1000 + shift).to_f64()
+            let error = (a.jaccard(numbers_from(p, shift, 1000 + shift))? - exact).abs()
+            assert error <= 4.0 * (exact * (1.0 - exact) / n.to_f64()).sqrt()
+        }
+    }
+}
+
+test "an empty signature, and clearing one" {
+    let p = Permutations.new(4, 1, .Affine32)?
+    let m = MinHash.new(p)
+    assert m.is_empty()
+    assert m.count() == 0.0
+    m.update(p, "x")
+    assert !m.is_empty()
+    m.clear()
+    assert m == MinHash.new(p)
+}
+
+test "signatures of different families cannot be compared" {
+    let a = MinHash.new(Permutations.new(4, 1, .Affine32)?)
+    assert why(try a.jaccard(MinHash.new(Permutations.new(4, 2, .Affine32)?))) == "Cannot compute Jaccard given MinHash with different seeds"
+    assert why(try a.jaccard(MinHash.new(Permutations.new(5, 1, .Affine32)?))) == "Cannot compute Jaccard given MinHash with different numbers of permutation functions"
+    assert why(try a.jaccard(MinHash.new(Permutations.new(4, 1, .Legacy)?))) == "Cannot compute Jaccard given MinHash with different permutation schemes"
+    assert why(try a.merge(MinHash.new(Permutations.new(4, 2, .Affine32)?))) == "Cannot merge MinHash with different seeds"
+    assert why(try MinHash.union([a])) == "Cannot union less than 2 MinHash"
+}
+
+test "values that make no sense are refused" {
+    assert why(try Permutations.new(0, 1, .Affine32)) == "num_perm must be positive"
+    assert why(try Permutations.new(4, 4294967296, .Affine32)) == "Seed must be between 0 and 2**32 - 1"
+    let p = Permutations.new(4, 1, .Affine32)?
+    let m = MinHash.new(p)
+    assert (try m.update_hash(p, 4294967296)).is_err()
+    assert (try m.update_hash(p, 4294967295)).is_ok()
+    assert (try MinHash.from_values([4294967296], 1, .Affine32)).is_err()
+    assert why(try MinHash.from_values([], 1, .Affine32)) == "hashvalues must not be empty"
+    assert MinHash.from_values(m.digest(), 1, .Affine32)? == m
+}
+
+test "bulk gives the signatures one by one" {
+    let p = Permutations.new(16, 1, .Affine32)?
+    let sets: Vec<Vec<Vec<u8>>> = [[std.bytes.of_str("a"), std.bytes.of_str("b")], []]
+    let all = MinHash.bulk(p, sets)
+    assert all[0] == set_of(p, ["b", "a"])
+    assert all[1].is_empty()
+}
+
+test "b-bit similarity is the original's" {
+    let p = Permutations.new(128, 1, .Affine32)?
+    let a = numbers_from(p, 0, 100)
+    let b = numbers_from(p, 50, 150)
+    let cases: Vec<(u64, f64, f64)> = [(1, 0.0, 0.328125), (4, 0.0, 0.3333333333333333), (4, 0.1, 0.3587954261991073), (2, 0.5, 0.49776785714285715)]
+    for c in cases {
+        let got = BBitMinHash.new(a, c.0, c.1)?.jaccard(BBitMinHash.new(b, c.0, c.1)?)?
+        assert (got - c.2).abs() < 1e-15
+    }
+}
+
+test "b-bit stored forms" {
+    let want: Vec<(Scheme, str)> = [
+        (.Affine32, "0500000000000000040000000000000000fdffffff01000000000000b0a5"),
+        (.Affine64, "0500000000000000040000000000000000fdffffff020000000000007023"),
+        (.Legacy, "050000000000000004000000000000000003000000000000000000b058"),
+    ]
+    for w in want {
+        let m = BBitMinHash.new(set_of(Permutations.new(3, 5, w.0)?, ["abc"]), 4, 0.0)?
+        assert hex(m.serialize()?) == w.1
+        assert BBitMinHash.deserialize(m.serialize()?)?.is_same(m)
+    }
+    let p = Permutations.new(77, 5, .Affine32)?
+    for b in 1..33 {
+        let m = BBitMinHash.new(set_of(p, ["abc"]), b, 0.25)?
+        let d = m.serialize()?
+        assert d.len() == m.bytesize()?
+        assert BBitMinHash.deserialize(d)?.is_same(m)
+        assert (try BBitMinHash.deserialize(d[0..d.len() - 1])).is_err()
+    }
+    assert (try BBitMinHash.new(MinHash.new(p), 33, 0.0)).is_err()
+    assert (try BBitMinHash.new(MinHash.new(p), 1, 1.5)).is_err()
+}

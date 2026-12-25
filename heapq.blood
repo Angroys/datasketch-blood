@@ -1,0 +1,63 @@
+/// Python's `heapq` on items of a distance, a tie breaker and a node. The order of the items inside the heap decides
+/// ties in the graph, so this moves them exactly as Python does.
+namespace datasketch
+
+@derive(Copy)
+priv struct Item { d: f64, tie: u64, id: u32 }
+
+priv fn before(a: Item, b: Item) -> bool { a.d < b.d || (a.d == b.d && a.tie < b.tie) }
+
+priv fn sift_down(mut h: Vec<Item>, start: u64, from: u64) {
+    let pos = from
+    let item = h[pos]
+    while pos > start {
+        let parent = (pos - 1) >> 1
+        if !before(item, h[parent]) { break }
+        h[pos] = h[parent]
+        pos = parent
+    }
+    h[pos] = item
+}
+
+priv fn sift_up(mut h: Vec<Item>, start: u64) {
+    let pos = start
+    let item = h[pos]
+    let child = 2 * pos + 1
+    while child < h.len() {
+        if child + 1 < h.len() && !before(h[child], h[child + 1]) { child += 1 }
+        h[pos] = h[child]
+        pos = child
+        child = 2 * pos + 1
+    }
+    h[pos] = item
+    sift_down(mut h, start, pos)
+}
+
+fn heap_push(mut h: Vec<Item>, x: Item) {
+    h.push(x)
+    sift_down(mut h, 0, h.len() - 1)
+}
+
+/// The smallest item. The heap must not be empty.
+fn heap_pop(mut h: Vec<Item>) -> Item {
+    let last = h[h.len() - 1]
+    h.truncate(h.len() - 1)
+    if h.len() == 0 { return last }
+    let least = h[0]
+    h[0] = last
+    sift_up(mut h, 0)
+    least
+}
+
+fn heap_replace(mut h: Vec<Item>, x: Item) {
+    h[0] = x
+    sift_up(mut h, 0)
+}
+
+fn heapify(mut h: Vec<Item>) {
+    let i = h.len() / 2
+    while i > 0 {
+        i -= 1
+        sift_up(mut h, i)
+    }
+}
