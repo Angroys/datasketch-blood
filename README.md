@@ -1,8 +1,8 @@
-# datasketch-blood
+# datasketch-blood: a datasketch port in Blood for MinHash, LSH, and HyperLogLog
 
-Finds near-duplicate lines and files, and estimates set similarity, distinct counts and nearest neighbours in little memory. It is a port of the Python library [datasketch](https://github.com/ekzhu/datasketch) to [Blood](https://github.com/anomalyco/blood), with a command line on top.
+datasketch-blood is an independent port of the Python library [datasketch](https://github.com/ekzhu/datasketch) to [Blood](https://github.com/anomalyco/blood), with a command-line interface built on top. It finds near-duplicate lines and files and estimates set similarity, distinct counts, and nearest neighbours in little memory for users working from the command line or Blood code. Blood is pre-alpha (this needs 0.0.23), so expect rough edges, and this project is not made or endorsed by the datasketch project.
 
-This is an independent port. It is not made or endorsed by the datasketch project. Blood is pre-alpha (this needs 0.0.23), so expect rough edges.
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -74,3 +74,17 @@ On a calmer machine a single run of the 100,000 lines took 0.4 s and 8.3 s, and 
 ## Credit and licence
 
 datasketch is by Eric Zhu and its contributors, under the MIT licence. This port keeps that licence, see [LICENSE](LICENSE).
+
+## Questions
+
+### Can datasketch-blood replace the Python datasketch library?
+
+It is a Blood library and CLI rather than a Python package, and Blood 0.0.23 is pre-alpha, so it cannot drop into Python code. It also lacks Redis, Cassandra, and MongoDB storage, asynchronous LSH, GPU mode, Python pickles, custom hash functions as an argument, LSH insertion and deletion sessions, buffer sizes, HNSW reversed_edges, and reading datasketch Bloom filter files. For standalone CLI tasks or Blood programs, it provides MinHash, BBitMinHash, WeightedMinHashGenerator, HyperLogLog, LSH indexes, and HNSW.
+
+### How does datasketch-blood compare to datasketch in speed and memory?
+
+In measurements by this project on a busy Apple silicon Mac against datasketch at commit 9c34f2a (best of three runs), dups -t 0.8 on 100,000 lines (20 MB) took 1.7 s and 62 MiB peak memory versus 52 s and 542 MiB for Python datasketch. On a calmer machine, a single run of those 100,000 lines took 0.4 s versus 8.3 s, and count on 100,000 lines on the busy machine took 0.03 s and 2.2 MiB versus 4.1 s and 106 MiB.
+
+### What command-line tools does datasketch-blood add on top of datasketch?
+
+Because Python datasketch is a library without a CLI, datasketch-blood adds commands including dups, seen, jaccard, count, topk, contain, nearest, minhash, weighted, and params. The binary forms of LeanMinHash, b-bit MinHash, and HyperLogLog match the original datasketch, while Bloom filter files use this port's own format.
